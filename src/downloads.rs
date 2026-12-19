@@ -18,6 +18,7 @@ use std::{
 struct Job {
     item: Item,
     cap: u32,
+    audio_lang: String,
 }
 struct Active {
     job: Job,
@@ -85,8 +86,9 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
     );
     fs::create_dir_all(dir)?;
     let cap = job.cap;
+    let audio = crate::api::ytdlp_audio_selector(&job.audio_lang, true);
     let format = format!(
-        "bv[height<={cap}][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/b[height<={cap}][ext=mp4]/bv[height<={cap}][ext=mp4]+ba[ext=m4a]"
+        "bv[height<={cap}][ext=mp4][vcodec^=avc1]+({audio})/bv[height<={cap}][ext=mp4]+({audio})/b[height<={cap}][ext=mp4]"
     );
     let mut child = Command::new(bin.join("resolver/yt-dlp.exe"))
         .current_dir(bin)
@@ -183,7 +185,7 @@ impl Downloads {
             Err(e) => self.error = Some(e.to_string()),
         }
     }
-    pub fn enqueue(&mut self, item: &Item, cap: u32) -> &'static str {
+    pub fn enqueue(&mut self, item: &Item, cap: u32, audio_lang: &str) -> &'static str {
         self.refresh();
         if saved(&self.files, &item.id) {
             return "Already saved in Downloads";
@@ -201,6 +203,7 @@ impl Downloads {
         self.queue.push_back(Job {
             item: item.clone(),
             cap,
+            audio_lang: audio_lang.to_owned(),
         });
         "Added to Downloads"
     }

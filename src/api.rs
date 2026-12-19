@@ -16,6 +16,28 @@ static HTTP: LazyLock<ureq::Agent> = LazyLock::new(|| {
 });
 static WORKING: Mutex<&str> = Mutex::new("IOS");
 pub const CLIENTS: [&str; 4] = ["Auto", "IOS", "ANDROID", "WEB"];
+pub const AUDIO_LANGS: [(&str, &str); 13] = [
+    ("original", "Original (default)"),
+    ("en", "English"),
+    ("tr", "Turkish"),
+    ("es", "Spanish"),
+    ("fr", "French"),
+    ("de", "German"),
+    ("pt", "Portuguese"),
+    ("ru", "Russian"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("ar", "Arabic"),
+    ("hi", "Hindi"),
+    ("it", "Italian"),
+];
+pub fn audio_lang_label(code: &str) -> &'static str {
+    AUDIO_LANGS
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, label)| *label)
+        .unwrap_or("Original (default)")
+}
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Rendition {
     pub height: u32,
@@ -472,6 +494,54 @@ pub fn feed(page: &Page, token: &str) -> Result<Data> {
     }
     Ok(d)
 }
+pub fn channel_avatars(ids: Vec<String>) -> Result<Data> {
+    let mut out = Data::default();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let fetch = |id: &str| -> Option<String> {
+        let browse_id = if id.starts_with('@') || id.contains('/') {
+            let page = Page::Channel(id.to_owned(), String::new());
+            let r = post("navigation/resolve_url", json!({"url": page.url()}), "WEB").ok()?;
+            let resolved = s(&r["endpoint"]["browseEndpoint"]["browseId"]);
+            if resolved.is_empty() {
+                return None;
+            }
+            resolved
+        } else {
+            id.to_owned()
+        };
+        let r = post("browse", json!({"browseId": browse_id}), "WEB").ok()?;
+        let mut avatar =
+            thumb(&get(&r["metadata"], "channelMetadataRenderer")["avatar"]["thumbnails"]);
+        if avatar.is_empty() {
+            avatar = thumb(get(&r["header"], "sources"));
+        }
+        (!avatar.is_empty()).then_some(avatar)
+    };
+    let mut results = vec![None; ids.len()];
+    std::thread::scope(|scope| {
+        let chunk = ids.len().div_ceil(4).max(1);
+        for (id_chunk, res_chunk) in ids.chunks(chunk).zip(results.chunks_mut(chunk)) {
+            scope.spawn(move || {
+                for (id, slot) in id_chunk.iter().zip(res_chunk.iter_mut()) {
+                    *slot = fetch(id);
+                }
+            });
+        }
+    });
+    for (id, avatar) in ids.into_iter().zip(results) {
+        if let Some(thumb) = avatar {
+            out.items.push(Item {
+                id,
+                thumb,
+                is_channel: true,
+                ..Default::default()
+            });
+        }
+    }
+    Ok(out)
+}
 pub fn related(id: &str) -> Result<Data> {
     let r = post("next", json!({"videoId":id}), "WEB")?;
     let root = &r["contents"]["twoColumnWatchNextResults"];
@@ -513,33 +583,37 @@ pub fn comments(token: &str) -> Result<Data> {
 }
 // A successful opening range doesn't establish that later media can be read.
 // Probe just one KiB. Only an explicit rejection justifies preparing a backup.
-pub fn range_rejected(streams: &Streams, fraction: f64) -> bool {
-    let rejected = |url: &str| {
-        let Some(length) = url::Url::parse(url)
-            .ok()
-            .and_then(|u| {
-                u.query_pairs()
-                    .find(|(k, _)| k == "clen")?
-                    .1
-                    .parse::<u64>()
-                    .ok()
-            })
-            .filter(|n| *n > 2048)
-        else {
-            return false;
-        };
-        let offset = ((length as f64 * fraction.clamp(0., 1.)) as u64).min(length - 1024);
-        matches!(
-            HTTP.get(url)
-                .config()
-                .timeout_global(Some(Duration::from_secs(2)))
-                .build()
-                .header("Range", format!("bytes={offset}-{}", offset + 1023))
-                .call(),
-            Err(ureq::Error::StatusCode(403))
-        )
+fn url_range_rejected(url: &str, fraction: f64) -> bool {
+    let Some(length) = url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.query_pairs()
+                .find(|(k, _)| k == "clen")?
+                .1
+                .parse::<u64>()
+                .ok()
+        })
+        .filter(|n| *n > 2048)
+    else {
+        return false;
     };
-    rejected(&streams.video) || streams.audio.as_deref().is_some_and(rejected)
+    let offset = ((length as f64 * fraction.clamp(0., 1.)) as u64).min(length - 1024);
+    matches!(
+        HTTP.get(url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .header("Range", format!("bytes={offset}-{}", offset + 1023))
+            .call(),
+        Err(ureq::Error::StatusCode(403))
+    )
+}
+pub fn range_rejected(streams: &Streams, fraction: f64) -> bool {
+    url_range_rejected(&streams.video, fraction)
+        || streams
+            .audio
+            .as_deref()
+            .is_some_and(|a| url_range_rejected(a, fraction))
 }
 
 fn accessible(url: &str, offset: u64) -> bool {
@@ -556,25 +630,191 @@ fn accessible(url: &str, offset: u64) -> bool {
                         .is_some_and(|x| x.as_bytes().starts_with(b"text/"))
             })
 }
-fn streams(r: &V, cap: u32, client: &str) -> Option<Streams> {
+fn audio_track_matches_lang(track_id: &str, lang: &str) -> bool {
+    if lang.is_empty() {
+        return false;
+    }
+    let code = track_id
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let target = lang.to_ascii_lowercase();
+    code == target || code.starts_with(&format!("{target}-"))
+}
+fn select_audio_format<'a>(formats: &'a [V], audio_lang: &str) -> Option<&'a V> {
+    let want_dub = !audio_lang.is_empty() && audio_lang != "original";
+    formats
+        .iter()
+        .filter(|v| {
+            v["url"].as_str().is_some_and(|u| u.starts_with("https://"))
+                && s(&v["mimeType"]).starts_with("audio/")
+                && v["isDrc"] != true
+                && !s(&v["mimeType"]).contains("iamf")
+        })
+        .max_by_key(|v| {
+            let track = &v["audioTrack"];
+            let track_id = track["id"].as_str().unwrap_or("");
+            let display = track["displayName"].as_str().unwrap_or("").to_lowercase();
+            let url_str = v["url"].as_str().unwrap_or("");
+            let is_descriptive = track_id.ends_with(".2") || display.contains("descriptive");
+            let is_auto_dub = track["isAutoDubbed"] == true
+                || track_id.ends_with(".10")
+                || display.contains("auto-dub")
+                || url_str.contains("acont%3Ddubbed-auto")
+                || url_str.contains("acont=dubbed-auto");
+            let is_original = track_id.ends_with(".4")
+                || display.contains("original")
+                || url_str.contains("acont%3Doriginal")
+                || url_str.contains("acont=original");
+            let is_dubbed = is_auto_dub
+                || track_id.ends_with(".3")
+                || display.contains("dubbed")
+                || url_str.contains("acont%3Ddubbed")
+                || url_str.contains("acont=dubbed");
+            let matches_lang = want_dub && audio_track_matches_lang(track_id, audio_lang);
+            let not_explicitly_non_default = track["audioIsDefault"] != false;
+            let is_mp4a = s(&v["mimeType"]).contains("mp4a");
+            let bitrate = v["bitrate"].as_u64().unwrap_or_default();
+            if want_dub {
+                (
+                    !is_descriptive,
+                    matches_lang,
+                    if matches_lang {
+                        !is_auto_dub
+                    } else {
+                        is_original
+                    },
+                    !is_dubbed,
+                    !is_auto_dub,
+                    is_mp4a,
+                    bitrate,
+                )
+            } else {
+                // Always prefer the original voice over dubbed/auto-dubbed tracks,
+                // even when InnerTube marks an English auto-dub as audioIsDefault.
+                (
+                    !is_descriptive,
+                    is_original,
+                    !is_dubbed,
+                    !is_auto_dub,
+                    not_explicitly_non_default,
+                    is_mp4a,
+                    bitrate,
+                )
+            }
+        })
+}
+pub fn ytdlp_audio_selector(audio_lang: &str, m4a_only: bool) -> String {
+    let valid_lang = !audio_lang.is_empty()
+        && audio_lang != "original"
+        && audio_lang
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if m4a_only {
+        if valid_lang {
+            format!(
+                "ba[ext=m4a][language^={audio_lang}]/ba[ext=m4a][format_note*=original]/ba[ext=m4a][format_note!*='dubbed']/ba[ext=m4a]"
+            )
+        } else {
+            "ba[ext=m4a][format_note*=original]/ba[ext=m4a][format_note!*='dubbed']/ba[ext=m4a]"
+                .into()
+        }
+    } else if valid_lang {
+        format!(
+            "ba[acodec^=mp4a][language^={audio_lang}]/ba[language^={audio_lang}]/ba[acodec^=mp4a][format_note*=original]/ba[format_note*=original]/ba[acodec^=mp4a]/ba"
+        )
+    } else {
+        "ba[acodec^=mp4a][format_note*=original]/ba[format_note*=original]/ba[acodec^=mp4a][format_note!*='dubbed']/ba[format_note!*='dubbed']/ba[acodec^=mp4a]/ba".into()
+    }
+}
+fn ytdlp_url_ok(url: &str) -> bool {
+    accessible(url, 0) && !url_range_rejected(url, 0.5)
+}
+// YouTube TVHTML5 URLs frequently return 403 for the first ~1.5-2.5s after
+// yt-dlp resolves them before flipping to 206 OK. Wait briefly for the top
+// candidate to activate instead of burning through lower resolutions.
+fn wait_for_ytdlp_url(url: &str, max_attempts: usize) -> bool {
+    for attempt in 0..max_attempts {
+        if ytdlp_url_ok(url) {
+            return true;
+        }
+        if attempt + 1 < max_attempts {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    false
+}
+fn ranked_ytdlp_audio(formats: &[V], audio_lang: &str) -> Vec<String> {
+    let want_dub = !audio_lang.is_empty() && audio_lang != "original";
+    let mut candidates: Vec<&V> = formats
+        .iter()
+        .filter(|f| {
+            f["protocol"] == "https"
+                && f["vcodec"] == "none"
+                && f["acodec"] != "none"
+                && f["url"].as_str().is_some_and(|u| u.starts_with("https://"))
+                && !s(&f["format_id"]).contains("-drc")
+        })
+        .collect();
+    candidates.sort_by_key(|f| {
+        let note = s(&f["format_note"]).to_lowercase();
+        let lang = s(&f["language"]).to_lowercase();
+        let is_descriptive = note.contains("descriptive");
+        let is_auto_dub = note.contains("auto-dub");
+        let is_original =
+            note.contains("original") || f["language_preference"].as_i64().unwrap_or(0) >= 10;
+        let is_dubbed = is_auto_dub
+            || note.contains("dubbed")
+            || f["language_preference"].as_i64().unwrap_or(0) <= -10;
+        let matches_lang = want_dub
+            && (lang == audio_lang.to_ascii_lowercase()
+                || lang.starts_with(&format!("{}-", audio_lang.to_ascii_lowercase())));
+        let is_mp4a = s(&f["acodec"]).starts_with("mp4a");
+        let abr = f["abr"].as_f64().unwrap_or_default() as u64;
+        if want_dub {
+            (
+                !is_descriptive,
+                matches_lang,
+                if matches_lang {
+                    !is_auto_dub
+                } else {
+                    is_original
+                },
+                !is_dubbed,
+                !is_auto_dub,
+                is_mp4a,
+                abr,
+            )
+        } else {
+            (
+                !is_descriptive,
+                is_original,
+                !is_dubbed,
+                !is_auto_dub,
+                true,
+                is_mp4a,
+                abr,
+            )
+        }
+    });
+    candidates
+        .into_iter()
+        .rev()
+        .filter_map(|f| f["url"].as_str().map(str::to_owned))
+        .collect()
+}
+fn streams(r: &V, cap: u32, client: &str, audio_lang: &str) -> Option<Streams> {
     let height = |v: &V| v["height"].as_u64().unwrap_or_default() as u32;
     let sd = &r["streamingData"];
     let mut choices = std::collections::BTreeMap::new();
     let mut initial = None;
-    for (key, dash) in [("formats", false), ("adaptiveFormats", true)] {
+    // Prefer adaptiveFormats (DASH) first so we get full resolution and the
+    // selected audio track (original vs dub) instead of a muxed 360p stream.
+    for (key, dash) in [("adaptiveFormats", true), ("formats", false)] {
         let a = arr(&sd[key]);
         let audio = if dash {
-            let Some(sound) = a
-                .iter()
-                .filter(|v| {
-                    v["url"].is_string()
-                        && s(&v["mimeType"]).starts_with("audio/")
-                        && v["audioTrack"]["audioIsDefault"] != false
-                        && v["isDrc"] != true
-                        && !s(&v["mimeType"]).contains("iamf")
-                })
-                .max_by_key(|v| (s(&v["mimeType"]).contains("mp4a"), v["bitrate"].as_u64()))
-            else {
+            let Some(sound) = select_audio_format(a, audio_lang) else {
                 continue;
             };
             Some(s(&sound["url"]))
@@ -629,16 +869,22 @@ fn streams(r: &V, cap: u32, client: &str) -> Option<Streams> {
         choices: std::sync::Arc::new(choices.into_values().rev().collect()),
     })
 }
-pub fn fallback(id: &str, cap: u32) -> Result<Streams> {
-    // Prefer a single client for the first lookup. Some videos need the full
-    // client set, so keep the normal resolver for failed lookups and stale URLs.
-    resolve_with(id, cap, "youtube:skip=hls,dash;player_client=visionos")
-        .or_else(|_| standard_fallback(id, cap))
+pub fn fallback(id: &str, cap: u32, audio_lang: &str) -> Result<Streams> {
+    // Use the full yt-dlp client set first since visionos frequently 403s on
+    // mid-stream seeks; fall back to visionos only if standard lookup fails.
+    standard_fallback(id, cap, audio_lang).or_else(|_| {
+        resolve_with(
+            id,
+            cap,
+            "youtube:skip=hls,dash;player_client=visionos",
+            audio_lang,
+        )
+    })
 }
-pub fn standard_fallback(id: &str, cap: u32) -> Result<Streams> {
-    resolve_with(id, cap, "youtube:skip=hls,dash")
+pub fn standard_fallback(id: &str, cap: u32, audio_lang: &str) -> Result<Streams> {
+    resolve_with(id, cap, "youtube:skip=hls,dash", audio_lang)
 }
-fn resolve_with(id: &str, cap: u32, extractor: &str) -> Result<Streams> {
+fn resolve_with(id: &str, cap: u32, extractor: &str, audio_lang: &str) -> Result<Streams> {
     use std::os::windows::process::CommandExt;
     // The directory distribution avoids unpacking the runtime on every invocation.
     #[cfg(not(test))]
@@ -646,6 +892,10 @@ fn resolve_with(id: &str, cap: u32, extractor: &str) -> Result<Streams> {
     #[cfg(test)]
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/resolver");
     let exe = dir.join("yt-dlp.exe");
+    let audio_sel = ytdlp_audio_selector(audio_lang, false);
+    let fmt = format!(
+        "bv[height<={cap}][vcodec^=avc1]+({audio_sel})/bv[height<={cap}]+({audio_sel})/b[height<={cap}]"
+    );
     let output = std::process::Command::new(exe)
         .creation_flags(0x08000000)
         .args([
@@ -665,7 +915,7 @@ fn resolve_with(id: &str, cap: u32, extractor: &str) -> Result<Streams> {
             "!is_live & !was_live",
             "--dump-json",
             "-f",
-            &format!("bv[height<={cap}][vcodec^=avc1]+ba[acodec^=mp4a]/bv[height<={cap}]+ba/b[height<={cap}]"),
+            &fmt,
             &format!("https://www.youtube.com/watch?v={id}"),
         ])
         .output()
@@ -679,17 +929,36 @@ fn resolve_with(id: &str, cap: u32, extractor: &str) -> Result<Streams> {
             .filter(|u| u.starts_with("https://"))
             .map(str::to_owned)
     };
-    let video = url(selected.first().unwrap_or(&info)).context("Missing stream URL")?;
-    let audio = selected.get(1).and_then(url);
-    let height = info["height"]
-        .as_u64()
-        .context("Missing video resolution")? as u32;
-    let mut choices = std::collections::BTreeMap::new();
-    for f in arr(&info["formats"]) {
+    let formats = arr(&info["formats"]);
+    // Wait briefly for YouTube's TVHTML5 CDN activation window (~1.5-2.5s) on
+    // the top candidate before falling back to alternate codecs or resolutions.
+    let mut audio_candidates = ranked_ytdlp_audio(formats, audio_lang);
+    if let Some(sel_audio) = selected.get(1).and_then(url)
+        && !audio_candidates.contains(&sel_audio)
+    {
+        audio_candidates.push(sel_audio);
+    }
+    let audio = if let Some(first) = audio_candidates.first()
+        && wait_for_ytdlp_url(first, 8)
+    {
+        Some(first.clone())
+    } else {
+        audio_candidates
+            .iter()
+            .skip(1)
+            .take(4)
+            .find(|u| ytdlp_url_ok(u))
+            .cloned()
+            .or_else(|| audio_candidates.into_iter().next())
+    };
+
+    let mut video_candidates: Vec<((u32, bool, bool, u64), u32, String, Option<String>)> =
+        Vec::new();
+    for f in formats {
         if f["protocol"] != "https" || f["vcodec"] == "none" {
             continue;
         }
-        let (Some(h), Some(video)) = (f["height"].as_u64(), url(f)) else {
+        let (Some(h), Some(v_url)) = (f["height"].as_u64(), url(f)) else {
             continue;
         };
         let sound = if f["acodec"] == "none" {
@@ -701,26 +970,65 @@ fn resolve_with(id: &str, cap: u32, extractor: &str) -> Result<Streams> {
             None
         };
         let h = h as u32;
-        choices.insert(
+        let vcodec = s(&f["vcodec"]);
+        let rank = (
             h,
-            Rendition {
-                height: h,
-                video,
-                audio: sound,
-            },
+            vcodec.starts_with("avc1"),
+            vcodec.starts_with("vp9") || vcodec.starts_with("vp09"),
+            f["tbr"].as_f64().unwrap_or_default() as u64,
         );
+        video_candidates.push((rank, h, v_url, sound));
+    }
+    video_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let picked = if let Some((_, h, v_url, sound)) =
+        video_candidates.iter().find(|(_, h, _, _)| *h <= cap)
+        && wait_for_ytdlp_url(v_url, 10)
+    {
+        Some((*h, v_url.clone(), sound.clone()))
+    } else {
+        video_candidates
+            .iter()
+            .filter(|(_, h, _, _)| *h <= cap)
+            .skip(1)
+            .take(8)
+            .find(|(_, _, v_url, _)| ytdlp_url_ok(v_url))
+            .map(|(_, h, v_url, sound)| (*h, v_url.clone(), sound.clone()))
+    };
+
+    let (height, video, final_audio) = if let Some(found) = picked {
+        found
+    } else {
+        let fallback_v = url(selected.first().unwrap_or(&info)).context("Missing stream URL")?;
+        ensure!(
+            wait_for_ytdlp_url(&fallback_v, 4),
+            "YouTube rejected all resolved video formats (403)"
+        );
+        let h = info["height"]
+            .as_u64()
+            .context("Missing video resolution")? as u32;
+        (h, fallback_v, audio.clone())
+    };
+
+    let mut choices: std::collections::BTreeMap<u32, Rendition> = std::collections::BTreeMap::new();
+    for (_, h, v_url, sound) in video_candidates {
+        choices.entry(h).or_insert(Rendition {
+            height: h,
+            video: v_url,
+            audio: sound,
+        });
     }
     choices.insert(
         height,
         Rendition {
             height,
             video: video.clone(),
-            audio: audio.clone(),
+            audio: final_audio.clone(),
         },
     );
     Ok(Streams {
         video,
-        audio,
+        audio: final_audio,
         height,
         choices: std::sync::Arc::new(choices.into_values().rev().collect()),
         quality: "yt-dlp".into(),
@@ -732,6 +1040,7 @@ pub fn watch(
     client: &str,
     cached: Option<Streams>,
     hide_shorts: bool,
+    audio_lang: &str,
 ) -> Result<Data> {
     let mut d = Data::default();
     let mut checked_short = false;
@@ -808,7 +1117,7 @@ pub fn watch(
                 return Ok(d);
             }
         }
-        if let Some(st) = streams(&r, cap, c) {
+        if let Some(st) = streams(&r, cap, c, audio_lang) {
             *WORKING.lock().unwrap() = CLIENTS[1..]
                 .iter()
                 .copied()
@@ -830,6 +1139,68 @@ pub fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selects_original_audio_over_english_autodub() {
+        let formats = vec![
+            json!({
+                "url": "https://rr1.googlevideo.com/audio_en_autodub",
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "bitrate": 130000,
+                "audioTrack": {
+                    "displayName": "English (US) (auto-dubbed)",
+                    "id": "en-US.10",
+                    "audioIsDefault": true,
+                    "isAutoDubbed": true
+                }
+            }),
+            json!({
+                "url": "https://rr1.googlevideo.com/audio_tr_original",
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "bitrate": 128000,
+                "audioTrack": {
+                    "displayName": "Turkish original",
+                    "id": "tr.4",
+                    "audioIsDefault": false
+                }
+            }),
+            json!({
+                "url": "https://rr1.googlevideo.com/audio_es_dub",
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "bitrate": 128000,
+                "audioTrack": {
+                    "displayName": "Spanish (dubbed)",
+                    "id": "es.3",
+                    "audioIsDefault": false
+                }
+            }),
+        ];
+        assert_eq!(
+            select_audio_format(&formats, "original").unwrap()["url"],
+            "https://rr1.googlevideo.com/audio_tr_original"
+        );
+        assert_eq!(
+            select_audio_format(&formats, "en").unwrap()["url"],
+            "https://rr1.googlevideo.com/audio_en_autodub"
+        );
+        assert_eq!(
+            select_audio_format(&formats, "es").unwrap()["url"],
+            "https://rr1.googlevideo.com/audio_es_dub"
+        );
+        // Unavailable dub language must still fall back to original, not English auto-dub.
+        assert_eq!(
+            select_audio_format(&formats, "de").unwrap()["url"],
+            "https://rr1.googlevideo.com/audio_tr_original"
+        );
+        let single = vec![json!({
+            "url": "https://rr1.googlevideo.com/plain",
+            "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+            "bitrate": 128000
+        })];
+        assert_eq!(
+            select_audio_format(&single, "original").unwrap()["url"],
+            "https://rr1.googlevideo.com/plain"
+        );
+    }
     #[test]
     fn excludes() {
         let mut d = Data::default();
@@ -863,7 +1234,7 @@ mod tests {
         let image = thumbnail(&d.items[0].thumb)?;
         assert!(image.resolution()[0] <= 320);
         let id = "aqz-KE-bpKQ";
-        let d = watch(id, 720, "Auto", None, true)?;
+        let d = watch(id, 720, "Auto", None, true, "original")?;
         println!("{} {:?}", d.title, d.streams.as_ref().map(|x| &x.quality));
         ensure!(d.streams.is_some(), "{}", d.error);
         let board = d.storyboard.as_ref().context("missing storyboard")?;

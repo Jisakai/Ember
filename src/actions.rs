@@ -10,22 +10,49 @@ impl App {
             .on_hover_text(format!("Save MP4 up to {cap}p in Downloads / Ember"))
             .clicked()
         {
-            let message = self.downloads.enqueue(i, cap);
+            let message = self.downloads.enqueue(i, cap, &self.prefs.audio_lang);
             self.notify(message);
             ui.ctx().request_repaint();
         }
     }
     pub fn check_updates(&mut self) {
-        if self.extra.updates.is_some() {
+        if self.extra.updates.is_some() || self.extra.updating {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         self.extra.updates = Some(rx);
+        self.extra.available_release = None;
         self.extra.status = "Checking…".into();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let _ =
-                tx.send(crate::polish::latest().unwrap_or_else(|_| "Update check failed".into()));
+            let _ = tx.send(crate::polish::UpdateEvent::Checked(
+                crate::polish::check_release(),
+            ));
+            ctx.request_repaint();
+        });
+    }
+    pub fn install_update(&mut self) {
+        if self.extra.updating {
+            return;
+        }
+        let Some(release) = self.extra.available_release.clone() else {
+            return;
+        };
+        if !release.has_package() {
+            self.ctx.open_url(OpenUrl::new_tab(release.html_url));
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.extra.updates = Some(rx);
+        self.extra.updating = true;
+        self.extra.status = format!("Downloading {}…", release.tag);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let event = match crate::polish::install_release(&release, &tx, &ctx) {
+                Ok(()) => crate::polish::UpdateEvent::ReadyToRestart,
+                Err(e) => crate::polish::UpdateEvent::Failed(e.to_string()),
+            };
+            let _ = tx.send(event);
             ctx.request_repaint();
         });
     }
@@ -127,11 +154,12 @@ impl App {
         let id = ViewportId::from_hash_of("ember-floating");
         let builder = ViewportBuilder::default()
             .with_title("Ember · Picture in picture")
+            .with_decorations(false)
             .with_always_on_top()
             .with_resizable(true)
             .with_taskbar(false)
-            .with_min_inner_size([380., 214.])
-            .with_inner_size([480., 270.]);
+            .with_min_inner_size([320., 180.])
+            .with_inner_size([460., 259.]);
         ctx.show_viewport_immediate(id, builder, |ui, _| {
             if ui.input(|i| {
                 i.viewport().close_requested()
@@ -144,22 +172,115 @@ impl App {
             if ui.input(|i| i.key_pressed(Key::Space)) {
                 self.play_pause();
             }
+            if ui.input(|i| i.key_pressed(Key::M)) {
+                self.mute();
+            }
+            if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                self.skip_by(-5.);
+            }
+            if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+                self.skip_by(5.);
+            }
+            // Frameless edge/corner resize handles so the compact PiP stays resizable.
+            use eframe::egui::viewport::ResizeDirection;
+            let screen = ui.ctx().content_rect();
+            let edge = 6.;
+            let corner = 12.;
+            if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                let left = pos.x <= screen.left() + edge;
+                let right = pos.x >= screen.right() - edge;
+                let top = pos.y <= screen.top() + edge;
+                let bottom = pos.y >= screen.bottom() - edge;
+                let c_left = pos.x <= screen.left() + corner;
+                let c_right = pos.x >= screen.right() - corner;
+                let c_top = pos.y <= screen.top() + corner;
+                let c_bottom = pos.y >= screen.bottom() - corner;
+                let dir = if (left || top) && c_left && c_top {
+                    Some((ResizeDirection::NorthWest, CursorIcon::ResizeNwSe))
+                } else if (right || top) && c_right && c_top {
+                    Some((ResizeDirection::NorthEast, CursorIcon::ResizeNeSw))
+                } else if (left || bottom) && c_left && c_bottom {
+                    Some((ResizeDirection::SouthWest, CursorIcon::ResizeNeSw))
+                } else if (right || bottom) && c_right && c_bottom {
+                    Some((ResizeDirection::SouthEast, CursorIcon::ResizeNwSe))
+                } else if left {
+                    Some((ResizeDirection::West, CursorIcon::ResizeHorizontal))
+                } else if right {
+                    Some((ResizeDirection::East, CursorIcon::ResizeHorizontal))
+                } else if top {
+                    Some((ResizeDirection::North, CursorIcon::ResizeVertical))
+                } else if bottom {
+                    Some((ResizeDirection::South, CursorIcon::ResizeVertical))
+                } else {
+                    None
+                };
+                if let Some((resize_dir, cursor)) = dir {
+                    ui.ctx().set_cursor_icon(cursor);
+                    if ui.input(|i| i.pointer.primary_pressed()) {
+                        ui.ctx()
+                            .send_viewport_cmd(ViewportCommand::BeginResize(resize_dir));
+                    }
+                }
+            }
             CentralPanel::default()
                 .frame(Frame::NONE.fill(Color32::BLACK))
                 .show(ui, |ui| self.video(ui));
         });
     }
     fn extras(&mut self) {
-        if let Some(msg) = self
-            .extra
-            .updates
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok())
-        {
+        let mut events = Vec::new();
+        let mut disconnect = false;
+        if let Some(rx) = &self.extra.updates {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnect = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnect {
             self.extra.updates = None;
-            self.extra.status = msg.clone();
-            if msg.ends_with("available") {
-                self.notify(format!("Ember {msg} · See Settings"));
+            self.extra.updating = false;
+        }
+        for ev in events {
+            match ev {
+                crate::polish::UpdateEvent::Checked(result) => {
+                    self.extra.updates = None;
+                    match result {
+                        Ok(Some(release)) => {
+                            let tag = release.tag.clone();
+                            self.extra.status = format!("{tag} available");
+                            self.extra.available_release = Some(release);
+                            self.notify(format!("Ember {tag} available"));
+                        }
+                        Ok(None) => {
+                            self.extra.status = "Up to date".into();
+                            self.extra.available_release = None;
+                        }
+                        Err(msg) => {
+                            self.extra.status = msg;
+                            self.extra.available_release = None;
+                        }
+                    }
+                }
+                crate::polish::UpdateEvent::Progress(msg) => {
+                    self.extra.status = msg;
+                }
+                crate::polish::UpdateEvent::ReadyToRestart => {
+                    self.extra.updates = None;
+                    self.extra.updating = false;
+                    self.extra.status = "Installing update…".into();
+                    self.ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                crate::polish::UpdateEvent::Failed(msg) => {
+                    self.extra.updates = None;
+                    self.extra.updating = false;
+                    self.extra.status = format!("Update failed: {msg}");
+                }
             }
         }
         if self.player.is_some() {

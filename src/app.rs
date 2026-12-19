@@ -36,6 +36,9 @@ pub struct Tab {
     pub home_stale: bool,
     checked_range: bool,
     retried_resolved: bool,
+    resolved_retries: u8,
+    last_resolved_retry: Option<Instant>,
+    last_direct_retry: Option<Instant>,
     saved_resume: bool,
     resolving: bool,
     recovery_attempted: bool,
@@ -54,6 +57,7 @@ impl Tab {
 pub enum Job {
     Resolver,
     RangeCheck,
+    Avatars,
     Page,
     Related,
     More,
@@ -89,9 +93,15 @@ impl Spring {
 // recovery jobs even if the original tab is closed before resolution finishes.
 type StreamSlot = std::sync::Arc<std::sync::Mutex<Option<api::Streams>>>;
 // Only background workers may wait on this lock. The UI always uses try_lock.
-fn resolve_slot(slot: &StreamSlot, id: &str, cap: u32, retry: bool) -> Result<api::Streams> {
+fn resolve_slot(
+    slot: &StreamSlot,
+    id: &str,
+    cap: u32,
+    retry: bool,
+    audio_lang: &str,
+) -> Result<api::Streams> {
     let mut cached = slot.lock().unwrap();
-    if let Some(s) = cached.as_ref() {
+    if !retry && let Some(s) = cached.as_ref() {
         let mut streams = s.clone();
         streams.select(cap);
         if streams.height <= cap {
@@ -99,9 +109,9 @@ fn resolve_slot(slot: &StreamSlot, id: &str, cap: u32, retry: bool) -> Result<ap
         }
     }
     let streams = if retry {
-        api::standard_fallback(id, cap)?
+        api::standard_fallback(id, cap, audio_lang)?
     } else {
-        api::fallback(id, cap)?
+        api::fallback(id, cap, audio_lang)?
     };
     *cached = Some(streams.clone());
     Ok(streams)
@@ -253,6 +263,7 @@ impl App {
         let slot = self.stream_slot(&id);
         let limit = self.prefs.quality;
         let client = self.prefs.client.clone();
+        let audio_lang = self.prefs.audio_lang.clone();
         std::thread::spawn(move || {
             let Ok(mut cached) = slot.try_lock() else {
                 return;
@@ -264,7 +275,7 @@ impl App {
                 h.min(limit)
             } else {
                 // Libraries created by earlier releases don't have a recovery hint.
-                let Ok(d) = api::watch(&id, limit, &client, None, true) else {
+                let Ok(d) = api::watch(&id, limit, &client, None, true, &audio_lang) else {
                     return;
                 };
                 let Some(stream) = d.streams else { return };
@@ -274,7 +285,7 @@ impl App {
                 stream.height
             };
             if std::sync::Arc::strong_count(&slot) > 1 {
-                *cached = api::fallback(&id, cap).ok();
+                *cached = api::fallback(&id, cap, &audio_lang).ok();
             }
         });
     }
@@ -365,7 +376,7 @@ impl App {
     }
     pub fn start_seek(&mut self) {
         if self.prefs.fallback
-            && (self.tab().backup.is_some() || (self.tab().resolving && self.tab().pos >= 60.))
+            && (self.tab().backup.is_some() || (self.tab().resolving && self.tab().pos >= 15.))
         {
             self.resolve_once()
         } else {
@@ -559,13 +570,25 @@ impl App {
                 self.request(Job::Page, move || {
                     let cached = cached
                         .or_else(|| crate::resume::open(&id, sealed.as_deref()?, prefs.quality));
-                    let mut data =
-                        api::watch(&id, prefs.quality, &prefs.client, cached, prefs.hide_shorts)?;
+                    let mut data = api::watch(
+                        &id,
+                        prefs.quality,
+                        &prefs.client,
+                        cached,
+                        prefs.hide_shorts,
+                        &prefs.audio_lang,
+                    )?;
                     if data.video.is_some()
                         && data.streams.is_none()
                         && let Some(slot) = slot
                     {
-                        data.streams = Some(resolve_slot(&slot, &id, prefs.quality, false)?);
+                        data.streams = Some(resolve_slot(
+                            &slot,
+                            &id,
+                            prefs.quality,
+                            false,
+                            &prefs.audio_lang,
+                        )?);
                         data.error.clear();
                     }
                     Ok(data)
@@ -601,6 +624,20 @@ impl App {
                 self.current().busy = false;
                 self.focus = true
             }
+            Page::Subscriptions => {
+                self.current().busy = false;
+                let missing: Vec<String> = self
+                    .tab()
+                    .data
+                    .items
+                    .iter()
+                    .filter(|i| i.thumb.is_empty())
+                    .map(|i| i.id.clone())
+                    .collect();
+                if !missing.is_empty() {
+                    self.request(Job::Avatars, move || api::channel_avatars(missing));
+                }
+            }
             Page::Search(..) | Page::Channel(..) | Page::Remote(_) => {
                 self.request(Job::Page, move || api::feed(&p, ""))
             }
@@ -619,18 +656,15 @@ impl App {
     }
     pub fn resolve_once(&mut self) {
         self.player = None;
+        let default_quality = self.prefs.quality;
         let t = self.current();
         if !t.data.error.is_empty() {
             t.paused = false;
         }
         t.data.error.clear();
         if let Some(mut streams) = t.backup.take() {
-            if let Some(cap) = t
-                .resolution
-                .or_else(|| t.data.streams.as_ref().map(|s| s.height))
-            {
-                streams.select(cap);
-            }
+            let cap = t.resolution.unwrap_or(default_quality);
+            streams.select(cap);
             t.data.streams = Some(streams);
             self.start();
             return;
@@ -645,20 +679,53 @@ impl App {
         let Page::Watch(id) = self.tab().page.clone() else {
             return;
         };
-        // Recovery shouldn't silently raise the bitrate of a playing video.
-        let cap = self
-            .tab()
-            .resolution
-            .or_else(|| self.tab().data.streams.as_ref().map(|s| s.height))
-            .unwrap_or(self.prefs.quality);
+        // Use the user's selected quality or Auto limit so a degraded stream
+        // never traps recovery at a lower resolution like 240p.
+        let cap = self.tab().resolution.unwrap_or(self.prefs.quality);
         self.current().resolving = true;
         let slot = self.stream_slot(&id);
         // While direct playback is still buffered we have time for the full
         // lookup. A fast link that fails at the handoff costs a second startup.
         let full_lookup = self.tab().retried_resolved || !self.tab().busy;
+        let audio_lang = self.prefs.audio_lang.clone();
         self.request(Job::Resolver, move || {
             Ok(Data {
-                streams: Some(resolve_slot(&slot, &id, cap, full_lookup)?),
+                streams: Some(resolve_slot(&slot, &id, cap, full_lookup, &audio_lang)?),
+                ..Default::default()
+            })
+        });
+    }
+    fn refresh_direct(&mut self, failed_client: &str) {
+        let Page::Watch(id) = self.tab().page.clone() else {
+            return;
+        };
+        let cap = self
+            .tab()
+            .resolution
+            .or_else(|| self.tab().data.streams.as_ref().map(|s| s.height))
+            .unwrap_or(self.prefs.quality);
+        let clients = &api::CLIENTS[1..];
+        let next_client = clients
+            .iter()
+            .position(|c| *c == failed_client)
+            .map(|i| clients[(i + 1) % clients.len()])
+            .unwrap_or(clients[0]);
+        let hide_shorts = self.prefs.hide_shorts;
+        let audio_lang = self.prefs.audio_lang.clone();
+        self.current().busy = true;
+        self.current().resolving = true;
+        self.request(Job::Resolver, move || {
+            let d = api::watch(&id, cap, next_client, None, hide_shorts, &audio_lang)?;
+            let streams = d.streams.ok_or_else(|| {
+                let msg = if d.error.is_empty() {
+                    "Stream refresh failed. Try yt-dlp for this video."
+                } else {
+                    &d.error
+                };
+                anyhow::anyhow!("{msg}")
+            })?;
+            Ok(Data {
+                streams: Some(streams),
                 ..Default::default()
             })
         });
@@ -696,10 +763,30 @@ impl App {
                         .is_some_and(|s| s.quality != "yt-dlp" && s.quality != "local")
                 {
                     self.current().recovery_attempted = true;
-                    if self.waiting_for_frame && self.tab().pos >= 60. {
+                    if self.waiting_for_frame && self.tab().pos >= 15. {
                         self.resolve_once();
                     } else {
                         self.prepare_recovery();
+                    }
+                }
+                continue;
+            }
+            if matches!(kind, Job::Avatars) {
+                if let Ok(d) = result {
+                    for item in d.items {
+                        if item.thumb.is_empty() {
+                            continue;
+                        }
+                        let _ = self.db.set_subscription_thumb(&item.id, &item.thumb);
+                        for tab in &mut self.tabs {
+                            if tab.page == Page::Subscriptions {
+                                for existing in &mut tab.data.items {
+                                    if existing.id == item.id && existing.thumb.is_empty() {
+                                        existing.thumb = item.thumb.clone();
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 continue;
@@ -713,7 +800,7 @@ impl App {
                     // Don't wait for FFmpeg to exhaust retries on a broken URL.
                     if n == self.active
                         && self.waiting_for_frame
-                        && t.pos >= 60.
+                        && t.pos >= 15.
                         && t.backup.is_some()
                         && self.prefs.fallback
                     {
@@ -755,7 +842,7 @@ impl App {
                 d.items.retain(|i| !i.short);
             }
             match kind {
-                Job::RangeCheck => unreachable!(),
+                Job::RangeCheck | Job::Avatars => unreachable!(),
                 Job::Resolver => {
                     t.data.streams = d.streams;
                     if n == self.active {
@@ -771,6 +858,9 @@ impl App {
                         d.comments = std::mem::take(&mut t.data.comments);
                     }
                     t.subscribed = self.db.subscribed(&d.channel_id);
+                    if t.subscribed && !d.channel_id.is_empty() && !d.avatar.is_empty() {
+                        let _ = self.db.set_subscription_thumb(&d.channel_id, &d.avatar);
+                    }
                     t.data = d;
                     if n == self.active && !t.paused && t.data.streams.is_some() {
                         self.start()
@@ -779,7 +869,12 @@ impl App {
                 Job::Related => {
                     t.data.avatar = d.avatar;
                     t.data.items = d.items;
-                    t.data.more = d.more
+                    t.data.more = d.more;
+                    if t.subscribed && !t.data.channel_id.is_empty() && !t.data.avatar.is_empty() {
+                        let _ = self
+                            .db
+                            .set_subscription_thumb(&t.data.channel_id, &t.data.avatar);
+                    }
                 }
                 Job::More => {
                     t.data.items.extend(d.items);
@@ -830,7 +925,7 @@ impl App {
             && self.player.is_some()
             && !self.tab().checked_range
             && !self.tab().paused
-            && self.tab().data.duration > 60.
+            && self.tab().data.duration > 15.
             && let Some(s) = self
                 .tab()
                 .data
@@ -839,7 +934,7 @@ impl App {
                 .filter(|s| s.quality != "yt-dlp" && s.quality != "local")
         {
             self.current().checked_range = true;
-            let fraction = if self.waiting_for_frame && self.tab().pos >= 60. {
+            let fraction = if self.waiting_for_frame && self.tab().pos >= 15. {
                 self.tab().pos / self.tab().data.duration
             } else {
                 0.75
@@ -901,18 +996,34 @@ impl App {
             if let Some(e) = err {
                 self.waiting_for_frame = false;
                 self.player = None;
-                if self.prefs.fallback
-                    && !self.tab().retried_resolved
+                let stream_error = ["opening media", "reading stream", "403", "Forbidden"]
+                    .iter()
+                    .any(|reason| e.contains(reason));
+                let can_retry_resolved = self.tab().resolved_retries < 2
+                    || self
+                        .tab()
+                        .last_resolved_retry
+                        .is_some_and(|at| at.elapsed().as_secs() >= 15);
+                if can_retry_resolved
                     && self
                         .tab()
                         .data
                         .streams
                         .as_ref()
                         .is_some_and(|s| s.quality == "yt-dlp")
-                    && (e.contains("opening media") || e.contains("reading stream"))
+                    && stream_error
                     && let Page::Watch(id) = self.tab().page.clone()
                 {
+                    if self
+                        .tab()
+                        .last_resolved_retry
+                        .is_some_and(|at| at.elapsed().as_secs() >= 15)
+                    {
+                        self.current().resolved_retries = 0;
+                    }
                     self.current().retried_resolved = true;
+                    self.current().resolved_retries += 1;
+                    self.current().last_resolved_retry = Some(Instant::now());
                     self.current().saved_resume = false;
                     self.db.forget_resume(&id);
                     self.resolved.retain(|(key, _, _)| key != &id);
@@ -926,11 +1037,28 @@ impl App {
                         .streams
                         .as_ref()
                         .is_some_and(|s| s.quality != "yt-dlp" && s.quality != "local")
-                    && ["opening media", "reading stream", "403", "Forbidden"]
-                        .iter()
-                        .any(|reason| e.contains(reason))
+                    && stream_error
                 {
                     self.resolve_once();
+                    return;
+                }
+                let can_retry_direct = self
+                    .tab()
+                    .last_direct_retry
+                    .is_none_or(|at| at.elapsed().as_secs() >= 15);
+                if !self.prefs.fallback
+                    && can_retry_direct
+                    && stream_error
+                    && let Some(failed_client) = self
+                        .tab()
+                        .data
+                        .streams
+                        .as_ref()
+                        .filter(|s| s.quality != "yt-dlp" && s.quality != "local")
+                        .map(|s| s.quality.clone())
+                {
+                    self.current().last_direct_retry = Some(Instant::now());
+                    self.refresh_direct(&failed_client);
                     return;
                 }
                 self.current().data.error = e;

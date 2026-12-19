@@ -24,6 +24,7 @@ pub struct Settings {
     pub session: Vec<Page>,
     pub origin: Option<[f32; 2]>,
     pub quality: u32,
+    pub audio_lang: String,
     pub reduced: bool,
     pub light: bool,
     pub solid: bool,
@@ -55,11 +56,12 @@ impl Default for Settings {
             session: vec![],
             origin: None,
             quality: 1080,
+            audio_lang: "original".into(),
             reduced: false,
             light: false,
             solid: false,
             remember: true,
-            fallback: false,
+            fallback: true,
             prepare_recent: true,
             borderless_video: true,
             client: "Auto".into(),
@@ -131,12 +133,23 @@ impl Store {
         std::fs::create_dir_all(dir)?;
         let db = Connection::open(dir.join("library.sqlite3"))?;
         db.execute_batch("PRAGMA foreign_keys=ON;
- CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY,title TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY,title TEXT NOT NULL,thumb TEXT NOT NULL DEFAULT '');
  CREATE TABLE IF NOT EXISTS playlists(id INTEGER PRIMARY KEY,name TEXT UNIQUE COLLATE NOCASE NOT NULL);
  CREATE TABLE IF NOT EXISTS playlist_items(list INTEGER REFERENCES playlists ON DELETE CASCADE,id TEXT,data TEXT,rank INTEGER,PRIMARY KEY(list,id));
  CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,data TEXT,watched_at INTEGER,position_sec REAL,duration_sec REAL);
  CREATE TABLE IF NOT EXISTS cache(key TEXT PRIMARY KEY,data TEXT,expires INTEGER);
  DELETE FROM cache WHERE expires<unixepoch();")?;
+        let has_thumb = db
+            .prepare("PRAGMA table_info(subscriptions)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(std::result::Result::ok)
+            .any(|col| col == "thumb");
+        if !has_thumb {
+            db.execute(
+                "ALTER TABLE subscriptions ADD COLUMN thumb TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
         Ok(Self {
             db,
             path: dir.join("settings.json"),
@@ -193,13 +206,22 @@ impl Store {
             .query_row("SELECT 1 FROM subscriptions WHERE id=?", [id], |_| Ok(()))
             .is_ok()
     }
-    pub fn toggle(&self, id: &str, title: &str) -> Result<()> {
+    pub fn toggle(&self, id: &str, title: &str, thumb: &str) -> Result<()> {
         if self.subscribed(id) {
             self.db
                 .execute("DELETE FROM subscriptions WHERE id=?", [id])?;
         } else {
+            self.db.execute(
+                "INSERT INTO subscriptions(id,title,thumb) VALUES(?,?,?)",
+                [id, title, thumb],
+            )?;
+        }
+        Ok(())
+    }
+    pub fn set_subscription_thumb(&self, id: &str, thumb: &str) -> Result<()> {
+        if !thumb.is_empty() {
             self.db
-                .execute("INSERT INTO subscriptions VALUES(?,?)", [id, title])?;
+                .execute("UPDATE subscriptions SET thumb=? WHERE id=?", [thumb, id])?;
         }
         Ok(())
     }
@@ -245,11 +267,12 @@ impl Store {
         if *p == Page::Subscriptions {
             return Ok(self
                 .db
-                .prepare("SELECT id,title FROM subscriptions ORDER BY title COLLATE NOCASE")?
+                .prepare("SELECT id,title,thumb FROM subscriptions ORDER BY title COLLATE NOCASE")?
                 .query_map([], |r| {
                     Ok(Item {
                         id: r.get(0)?,
                         title: r.get(1)?,
+                        thumb: r.get(2)?,
                         is_channel: true,
                         ..Default::default()
                     })
@@ -447,9 +470,18 @@ mod tests {
         assert_eq!(db.items(&p)?[0].id, "b");
         db.edit(n, "b", 0)?;
         assert_eq!(db.items(&p)?.len(), 1);
-        db.toggle("test", "Test")?;
+        db.toggle("test", "Test", "https://yt3.ggpht.com/avatar")?;
         assert!(db.subscribed("test"));
-        db.toggle("test", "Test")?;
+        assert_eq!(
+            db.items(&Page::Subscriptions)?[0].thumb,
+            "https://yt3.ggpht.com/avatar"
+        );
+        db.set_subscription_thumb("test", "https://yt3.ggpht.com/avatar2")?;
+        assert_eq!(
+            db.items(&Page::Subscriptions)?[0].thumb,
+            "https://yt3.ggpht.com/avatar2"
+        );
+        db.toggle("test", "Test", "")?;
         db.record(&a, 25., 100.)?;
         db.record(&b, 99., 100.)?;
         drop(db);
@@ -476,7 +508,7 @@ mod tests {
         assert_eq!(db.position("a"), 0.);
         assert_eq!(db.items(&p)?.len(), 1);
         let mut prefs: Settings = serde_json::from_str(r#"{"volume":0.4}"#)?;
-        assert!(prefs.remember && !prefs.light);
+        assert!(prefs.remember && !prefs.light && prefs.audio_lang == "original");
         prefs.keywords.push("kites".into());
         prefs.light = true;
         db.save(&prefs)?;
@@ -484,6 +516,39 @@ mod tests {
         assert_eq!(db.settings().keywords, ["kites"]);
         drop(db);
         std::fs::remove_file(path.join("settings.json"))?;
+        std::fs::remove_file(path.join("library.sqlite3"))?;
+        std::fs::remove_dir(path)?;
+        Ok(())
+    }
+    #[test]
+    fn migrates_legacy_subscriptions_table() -> Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "ember-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path)?;
+        {
+            let legacy = Connection::open(path.join("library.sqlite3"))?;
+            legacy.execute_batch(
+                "CREATE TABLE subscriptions(id TEXT PRIMARY KEY,title TEXT NOT NULL);
+                 INSERT INTO subscriptions VALUES('UC123','Legacy Channel');",
+            )?;
+        }
+        let db = Store::open(&path)?;
+        let subs = db.items(&Page::Subscriptions)?;
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].id, "UC123");
+        assert_eq!(subs[0].title, "Legacy Channel");
+        assert!(subs[0].thumb.is_empty());
+        db.set_subscription_thumb("UC123", "https://yt3.ggpht.com/legacy")?;
+        assert_eq!(
+            db.items(&Page::Subscriptions)?[0].thumb,
+            "https://yt3.ggpht.com/legacy"
+        );
+        drop(db);
         std::fs::remove_file(path.join("library.sqlite3"))?;
         std::fs::remove_dir(path)?;
         Ok(())

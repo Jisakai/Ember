@@ -826,7 +826,7 @@ impl App {
             });
         }
         if show(
-            "playback speed ambient theater automatic recovery quality fullscreen client resolver yt-dlp volume prepare",
+            "playback speed ambient theater automatic recovery quality audio voice dub language original fullscreen client resolver yt-dlp volume prepare",
         ) {
             ui.add_space(12.);
             card(ui).show(ui, |ui| {
@@ -850,6 +850,22 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
             });
             ui.label(txt(
                 "Applies to new videos. Change quality in the player at any time.",
+                13.,
+                colors.muted,
+            ));
+            ui.add_space(6.);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Audio language");
+                ComboBox::from_id_salt("audio-lang")
+                    .selected_text(api::audio_lang_label(&self.prefs.audio_lang))
+                    .show_ui(ui, |ui| {
+                        for (code, label) in api::AUDIO_LANGS {
+                            ui.selectable_value(&mut self.prefs.audio_lang, code.into(), label);
+                        }
+                    });
+            });
+            ui.label(txt(
+                "Always plays the video’s original voice by default. Pick a language to prefer dubbed audio when available.",
                 13.,
                 colors.muted,
             ));
@@ -948,14 +964,29 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                     "Check GitHub for updates at startup",
                 );
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Check for updates").clicked() {
+                    let busy = self.extra.updates.is_some() || self.extra.updating;
+                    if ui
+                        .add_enabled(!busy, Button::new("Check for updates"))
+                        .clicked()
+                    {
                         self.check_updates();
                     }
-                    ui.label(&self.extra.status);
-                    ui.hyperlink_to(
-                        "Releases",
-                        "https://github.com/Jisakai/Ember/releases/latest",
-                    );
+                    if let Some(release) = self.extra.available_release.clone()
+                        && !self.extra.updating
+                    {
+                        let label = if release.has_package() {
+                            format!("Install {}", release.tag)
+                        } else {
+                            format!("Open {}", release.tag)
+                        };
+                        if ui.button(txt(&label, 14., ACCENT)).clicked() {
+                            self.install_update();
+                        }
+                    }
+                    if !self.extra.status.is_empty() {
+                        ui.label(&self.extra.status);
+                    }
+                    ui.hyperlink_to("Releases", crate::polish::RELEASES_URL);
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!(
@@ -1035,6 +1066,7 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
             .map(|v| v.channel.clone())
             .unwrap_or_else(|| self.tab().title().into());
         let on = self.tab().subscribed;
+        let avatar = self.tab().data.avatar.clone();
         if ui
             .button(txt(
                 if on { "Subscribed" } else { "Subscribe" },
@@ -1043,7 +1075,7 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
             ))
             .clicked()
         {
-            self.check(self.db.toggle(&id, &name));
+            self.check(self.db.toggle(&id, &name, &avatar));
             self.refresh_local()
         }
     }
@@ -1382,7 +1414,7 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
         };
         let (r, res) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
         if self.extra.pip && res.drag_started() {
-            self.ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
         if res.hovered() {
             let dy = ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
@@ -1402,8 +1434,9 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                     .paint_at(ui, r.expand(n as f32 * 3.));
             }
         }
+        let edge_to_edge = self.full || self.extra.pip;
         ui.painter()
-            .rect_filled(r, if self.full { 0 } else { 10 }, Color32::BLACK);
+            .rect_filled(r, if edge_to_edge { 0 } else { 10 }, Color32::BLACK);
         if let Some(t) = &self.frame {
             let size = t.resolution_vec2();
             let rect = Rect::from_center_size(r.center(), size * (w / size.x).min(h / size.y));
@@ -1427,7 +1460,7 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                             Rect::from_center_size(r.center(), size * (w / size.x).min(h / size.y));
                         Image::from_texture(&texture)
                             .uv(uv.shrink2(inset))
-                            .corner_radius(if self.full { 0 } else { 10 })
+                            .corner_radius(if edge_to_edge { 0 } else { 10 })
                             .tint(Color32::from_gray(92))
                             .paint_at(ui, rect);
                     }
@@ -1456,7 +1489,14 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                 WHITE,
             );
         }
-        if !self.full {
+        if self.extra.pip {
+            ui.painter().rect_stroke(
+                r,
+                0,
+                Stroke::new(1., Color32::from_white_alpha(30)),
+                StrokeKind::Inside,
+            );
+        } else if !self.full {
             rim(ui.painter(), r, 10, false)
         }
         res.context_menu(|ui| {
@@ -1532,12 +1572,14 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
         ui.add_space(15.);
         if !self.full
             && !self.tab().busy
+            && !self.tab().data.error.is_empty()
+            && self.tab().data.video.is_some()
             && self
                 .tab()
                 .data
                 .streams
                 .as_ref()
-                .is_some_and(|s| s.quality != "yt-dlp" && !self.tab().data.error.is_empty())
+                .is_none_or(|s| s.quality != "yt-dlp")
         {
             ui.horizontal_wrapped(|ui| {
                 ui.label(txt(
@@ -1546,6 +1588,10 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                     colors.body,
                 ));
                 if ui.button("Use yt-dlp for this video").clicked() {
+                    self.resolve_once()
+                }
+                if !self.prefs.fallback && ui.button("Always recover automatically").clicked() {
+                    self.prefs.fallback = true;
                     self.resolve_once()
                 }
             });
@@ -1756,9 +1802,14 @@ impl App {
             self.floating_video();
         }
         let mut undo = false;
+        let mut trigger_update = false;
         if let Some((start, text)) = &self.notice
             && start.elapsed().as_secs_f32() < 5.
         {
+            let can_install = self.extra.available_release.is_some()
+                && !self.extra.updating
+                && text.starts_with("Ember ")
+                && text.ends_with("available");
             Area::new(Id::unique("toast"))
                 .anchor(Align2::CENTER_BOTTOM, [0., -26.])
                 .order(Order::Foreground)
@@ -1773,12 +1824,19 @@ impl App {
                                 ui.label(text);
                                 if self.extra.undo.is_some() {
                                     undo = ui.button("Undo").clicked();
+                                } else if can_install {
+                                    trigger_update =
+                                        ui.button(txt("Install", 14., ACCENT)).clicked();
                                 }
                             });
                         });
                 });
             self.ctx
                 .request_repaint_after(Duration::from_millis(5000).saturating_sub(start.elapsed()))
+        }
+        if trigger_update {
+            self.notice = None;
+            self.install_update();
         }
         if undo && let Some(u) = self.extra.undo.take() {
             if let crate::store::Undo::History(id, ..) = &u {
@@ -1806,7 +1864,10 @@ impl App {
         {
             self.invalidate_home();
         }
-        if (prev.fallback && !self.prefs.fallback) || (prev.remember && !self.prefs.remember) {
+        if (prev.fallback && !self.prefs.fallback)
+            || (prev.remember && !self.prefs.remember)
+            || prev.audio_lang != self.prefs.audio_lang
+        {
             self.clear_streams();
         }
         if prev.light != self.prefs.light {
@@ -2169,6 +2230,25 @@ mod tests {
                     assert!(quality_pos(&out).x > controls(&out).x + 85.);
                     assert!(quality_pos(&fullscreen).x > clock.x + 85.);
                     app.full = false;
+                    // Verify compact PiP keeps the quick quality selector visible even at 460×259.
+                    app.extra.pip = true;
+                    let pip_input = RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(460., 259.))),
+                        ..Default::default()
+                    };
+                    let pip_out = ctx.run_ui(pip_input, |ui| {
+                        CentralPanel::default()
+                            .frame(Frame::NONE.fill(Color32::BLACK))
+                            .show(ui, |ui| app.video(ui));
+                    });
+                    assert!(
+                        pip_out.shapes.iter().any(|s| matches!(
+                            &s.shape,
+                            Shape::Text(t) if t.galley.text().contains("720p")
+                        )),
+                        "missing quick quality selector in PiP"
+                    );
+                    app.extra.pip = false;
                     let volume = app.prefs.volume;
                     app.mute();
                     assert_eq!(app.prefs.volume, 0.);

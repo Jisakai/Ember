@@ -18,7 +18,7 @@ DisableDirPage=no
 Compression=zip/6
 SolidCompression=no
 CloseApplications=yes
-RestartApplications=no
+RestartApplications=yes
 #ifdef Sandbox
 DefaultDirName={src}\test-install\Ember
 OutputBaseFilename=Ember-Installer-Test
@@ -46,4 +46,6 @@ Name: "{userdesktop}\Ember"; Filename: "{app}\ember.exe"; WorkingDir: "{app}"; T
 #endif
 
 [Run]
-Filename: "{app}\ember.exe"; Description: "Launch Ember"; Flags: nowait postinstall skipifsilent
+#ifndef Sandbox
+Filename: "{app}\ember.exe"; Description: "Launch Ember"; Flags: nowait postinstall
+#endif
