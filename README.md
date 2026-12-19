@@ -82,7 +82,9 @@ Open **Library → Downloads** to see progress, cancel a transfer, retry a failu
 - T toggles theater mode. P opens the current video in a separate, resizable always-on-top window. Changing tabs ends picture-in-picture. Press P or Escape to return. Double-click video for fullscreen. Scroll over video to change volume.
 - Playback options include remembered speed from 0.5× to 2×. Speed changes also change pitch. Chapters are read from timestamped description lines. Windows media controls can display the active title and send play and pause commands.
 - In Settings, star a keyword to give it twice as many slots per round when results are available. Hide watched videos, reset hidden recommendations or switch to a compact grid. Clearing the cache removes cached images and protected links without deleting your library.
-- Optional session restore saves up to 32 pages including searches on this PC independently of history. Background pages load when selected. Optional update checks query the latest public GitHub release at startup. Updates are installed manually.
+- In **Settings → Playback → Audio language**, Ember prefers the original audio by default. Choose another language to prefer a dub when available.
+- Optional session restore saves up to 32 pages including searches on this PC independently of history. Background pages load when selected.
+- In **Settings → System**, select **Check for updates** and then **Install** to approve an available update. Startup checks are optional. Users upgrading from v1.5 should run the new installer or extract the portable ZIP to a fresh folder.
 
 ## Building from source
 
