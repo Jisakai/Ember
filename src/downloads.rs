@@ -107,14 +107,32 @@ impl Default for Downloads {
     }
 }
 
+fn is_program_files(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .any(|pf| {
+            let pf = pf.to_string_lossy().to_ascii_lowercase();
+            !pf.is_empty() && lower.starts_with(&pf)
+        })
+}
+
 pub fn folder() -> anyhow::Result<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && !is_program_files(dir)
+    {
+        return Ok(dir.join("Downloads"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        && !local.is_empty()
+    {
+        return Ok(PathBuf::from(local).join("Ember").join("Downloads"));
+    }
     let dirs = directories::UserDirs::new()
         .ok_or_else(|| anyhow::anyhow!("Windows profile unavailable"))?;
-    Ok(dirs
-        .download_dir()
-        .map(Path::to_owned)
-        .unwrap_or_else(|| dirs.home_dir().join("Downloads"))
-        .join("Ember"))
+    Ok(dirs.home_dir().join("Ember").join("Downloads"))
 }
 
 pub fn video_id_from_filename(file_name: &str) -> Option<String> {
@@ -598,7 +616,7 @@ impl Downloads {
             if ui.button("Refresh").clicked() {
                 self.refresh();
             }
-            ui.colored_label(colors.muted, "MP4  ·  Downloads / Ember");
+            ui.colored_label(colors.muted, "MP4  ·  Ember / Downloads");
             ui.add_space(8.);
             let enter = ui
                 .add(
@@ -1312,7 +1330,7 @@ fn local_in(dir: &Path, name: &str) -> anyhow::Result<crate::api::Streams> {
     let path = scan(dir)?
         .into_iter()
         .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(name))
-        .ok_or_else(|| anyhow::anyhow!("This MP4 is no longer in Downloads / Ember."))?;
+        .ok_or_else(|| anyhow::anyhow!("This MP4 is no longer in Ember / Downloads."))?;
     Ok(crate::api::Streams {
         video: path.to_string_lossy().into_owned(),
         audio: None,
@@ -1364,6 +1382,13 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn downloads_folder_lives_inside_ember_folder() -> anyhow::Result<()> {
+        let dir = folder()?;
+        assert_eq!(dir.file_name().and_then(|n| n.to_str()), Some("Downloads"));
         Ok(())
     }
 

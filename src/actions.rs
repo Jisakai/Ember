@@ -7,7 +7,7 @@ impl App {
             .unwrap_or(self.prefs.quality);
         if ui
             .button("Download")
-            .on_hover_text(format!("Save MP4 up to {cap}p in Downloads / Ember"))
+            .on_hover_text(format!("Save MP4 up to {cap}p in Ember / Downloads"))
             .clicked()
         {
             let message = self.downloads.enqueue(i, cap, &self.prefs.audio_lang);

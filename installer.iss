@@ -45,6 +45,12 @@ Name: "{userprograms}\Ember"; Filename: "{app}\ember.exe"; WorkingDir: "{app}"
 Name: "{userdesktop}\Ember"; Filename: "{app}\ember.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 #endif
 
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\Downloads"
+#ifndef Sandbox
+Type: filesandordirs; Name: "{localappdata}\Ember\Downloads"
+#endif
+
 [Run]
 #ifndef Sandbox
 Filename: "{app}\ember.exe"; Description: "Launch Ember"; Flags: nowait postinstall
