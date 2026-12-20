@@ -59,6 +59,7 @@ struct Active {
     child: Child,
     events: Receiver<String>,
     errors: Receiver<String>,
+    err_thread: Option<std::thread::JoinHandle<()>>,
     status: String,
     last_error: String,
     cancelled: bool,
@@ -355,10 +356,10 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
             "mp4",
         ]);
     if job.attempt > 0 {
-        // Fallback pass: switch player clients if default web/SABR returns 403 or missing formats.
+        // Fallback pass: switch player clients if default client returns 403 or missing formats.
         cmd.args([
             "--extractor-args",
-            "youtube:player_client=android_vr,web_safari,tv",
+            "youtube:player_client=visionos,web_safari",
         ]);
     }
     let mut child = cmd
@@ -409,12 +410,24 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
         ctx_out.request_repaint();
     });
     let ctx_err = ctx.clone();
-    std::thread::spawn(move || {
+    let err_thread = std::thread::spawn(move || {
+        let mut saw_error = false;
+        let mut fallback = String::new();
         for line in BufReader::new(err).lines().map_while(Result::ok) {
             if let Some(msg) = clean_ytdlp_error(&line) {
+                saw_error = true;
                 let _ = err_tx.send(msg);
                 ctx_err.request_repaint();
+            } else {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with("WARNING:") {
+                    fallback = trimmed.to_owned();
+                }
             }
+        }
+        if !saw_error && !fallback.is_empty() {
+            let _ = err_tx.send(fallback);
+            ctx_err.request_repaint();
         }
     });
     let status = if job.attempt > 0 {
@@ -427,6 +440,7 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
         child,
         events,
         errors,
+        err_thread: Some(err_thread),
         status,
         last_error: String::new(),
         cancelled: false,
@@ -575,6 +589,9 @@ impl Downloads {
                 Err(_) => false,
             };
             let mut a = self.active.take().unwrap();
+            if let Some(handle) = a.err_thread.take() {
+                let _ = handle.join();
+            }
             if let Some(e) = a.errors.try_iter().last() {
                 a.last_error = e;
             }
@@ -594,6 +611,9 @@ impl Downloads {
                 });
                 self.spawn_assets_fetch(ctx, a.job.item.clone(), file_name, false);
                 return Some("Saved to Downloads".into());
+            }
+            if a.last_error.is_empty() && ok {
+                a.last_error = "Download skipped or MP4 not created".into();
             }
             let err_lower = a.last_error.to_ascii_lowercase();
             let unrecoverable = err_lower.contains("sign in")
