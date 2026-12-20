@@ -2577,6 +2577,7 @@ mod tests {
         assert_eq!(app.extra.closed.back(), Some(&Page::History));
         // Exercise Offline playback with a custom playlist sidebar and offline subtitles.
         app.current().page = Page::Offline("Intro [aaaaaaaaaaa].mp4".into());
+        app.current().pos = 0.;
         app.current().data.title = "Intro".into();
         app.current().data.streams = Some(api::Streams {
             video: String::new(),
@@ -2622,6 +2623,7 @@ mod tests {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
             ..Default::default()
         };
+        let _ = ctx.run_ui(offline_input.clone(), |ui| app.draw(ui));
         let offline_out = ctx.run_ui(offline_input, |ui| app.draw(ui));
         assert!(
             offline_out.shapes.iter().any(|s| matches!(
@@ -2647,6 +2649,9 @@ mod tests {
         app.toggle_subtitles();
         assert_eq!(app.tab().subtitle_lang, None);
         app.current().offline_playlist = None;
+        app.current().data.streams = None;
+        app.current().data.subtitles.clear();
+        app.current().subtitle_cues.clear();
         // Exercise a real secondary click on the first result, including the
         // popup's initial sizing pass.
         app.current().page = Page::History;
