@@ -73,7 +73,7 @@ With automatic recovery enabled, Ember can reuse replacement streams for recent 
 
 Select **Download** under a video or in a video card’s right-click menu. Ember queues one video at a time and requests an MP4 up to the selected quality. Only download videos you have permission to save. Some videos may be unavailable. The download action runs the bundled yt-dlp and FFmpeg tools independently of automatic playback recovery.
 
-Open **Library → Downloads** to see progress, cancel a transfer, retry a failure or play a saved MP4 directly in Ember. **Open folder** shows the files in your Windows Downloads folder under Ember. Keep Ember open until downloads finish. Completed files stay on disk after you close the app. Unfinished transfers can leave data in the .partial subfolder. Use **Refresh** after moving files.
+Open **Library → Downloads** to see progress, cancel a transfer, retry a failure or play a saved MP4 directly in Ember. Downloads, local thumbnails, and offline English/Turkish subtitles are stored inside Ember’s own `Downloads` folder (removed automatically if you uninstall Ember, and preserved on upgrades). Create custom lists to organize offline videos via drag-and-drop or the right-click menu without duplicating MP4 files on disk, and play any list with an Up Next playlist sidebar and auto-advance. **Open folder** opens Ember’s `Downloads` folder. Keep Ember open until downloads finish. Unfinished transfers can leave data in the `.partial` subfolder. Use **Refresh** after moving files.
 
 ## Desktop and player controls
 
@@ -83,6 +83,7 @@ Open **Library → Downloads** to see progress, cancel a transfer, retry a failu
 - Playback options include remembered speed from 0.5× to 2×. Speed changes also change pitch. Chapters are read from timestamped description lines. Windows media controls can display the active title and send play and pause commands.
 - In Settings, star a keyword to give it twice as many slots per round when results are available. Hide watched videos, reset hidden recommendations or switch to a compact grid. Clearing the cache removes cached images and protected links without deleting your library.
 - In **Settings → Playback → Audio language**, Ember prefers the original audio by default. Choose another language to prefer a dub when available.
+- Use the **CC** menu in the player (or press **C**) to switch between Off, English, and Turkish subtitles for both online videos and offline downloads (preferring manual captions with auto-generated fallback). Set a default in **Settings → Playback → Default subtitles**.
 - Optional session restore saves up to 32 pages including searches on this PC independently of history. Background pages load when selected.
 - In **Settings → System**, select **Check for updates** and then **Install** to approve an available update. Startup checks are optional. Users upgrading from v1.5 should run the new installer or extract the portable ZIP to a fresh folder.
 
