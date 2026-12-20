@@ -513,7 +513,7 @@ impl Downloads {
                     duration: a.job.item.duration.clone(),
                     ..Default::default()
                 });
-                self.spawn_assets_fetch(ctx, a.job.item, file_name, false);
+                self.spawn_assets_fetch(ctx, a.job.item.clone(), file_name, false);
                 return Some("Saved to Downloads".into());
             }
             self.failed.push(a.job.clone());
