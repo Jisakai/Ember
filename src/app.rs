@@ -34,6 +34,10 @@ pub struct Tab {
     pub lists: Vec<(i64, String)>,
     pub subscribed: bool,
     pub home_stale: bool,
+    pub subtitle_lang: Option<String>,
+    pub subtitle_cues: Vec<crate::subtitles::Cue>,
+    pub subtitle_loading: bool,
+    pub offline_playlist: Option<crate::downloads::OfflinePlaylist>,
     checked_range: bool,
     retried_resolved: bool,
     resolved_retries: u8,
@@ -65,6 +69,7 @@ pub enum Job {
 }
 type Reply = (u64, Job, Result<Data>);
 type Bitmap = (u64, String, Option<ColorImage>);
+type SubtitleReply = (u64, String, Result<Vec<crate::subtitles::Cue>>);
 
 #[derive(Default)]
 pub struct Spring {
@@ -129,9 +134,11 @@ pub struct App {
     serial: u64,
     tx: Sender<Reply>,
     rx: Receiver<Reply>,
-    images: Sender<Bitmap>,
+    pub(crate) images: Sender<Bitmap>,
     results: Receiver<Bitmap>,
-    pending: HashSet<(u64, String)>,
+    subs_tx: Sender<SubtitleReply>,
+    subs_rx: Receiver<SubtitleReply>,
+    pub(crate) pending: HashSet<(u64, String)>,
     pub(crate) textures: VecDeque<(u64, String, Option<TextureHandle>)>,
     pub player: Option<Player>,
     pub frame: Option<TextureHandle>,
@@ -158,6 +165,7 @@ impl App {
     pub fn new(ctx: Context, db: Store, prefs: Settings, backdrop: Backdrop, page: Page) -> Self {
         let (tx, rx) = mpsc::channel();
         let (images, results) = mpsc::channel();
+        let (subs_tx, subs_rx) = mpsc::channel();
         let width = if prefs.sidebar { 232. } else { 0. };
         let mut a = Self {
             downloads: Default::default(),
@@ -174,6 +182,8 @@ impl App {
             rx,
             images,
             results,
+            subs_tx,
+            subs_rx,
             pending: Default::default(),
             textures: Default::default(),
             player: None,
@@ -362,6 +372,88 @@ impl App {
                 .send_viewport_cmd(ViewportCommand::Fullscreen(self.full));
         }
     }
+    pub fn set_subtitle(&mut self, lang: Option<String>) {
+        self.prefs.subtitle_lang = lang.clone().unwrap_or_else(|| "off".into());
+        self.load_subtitle_for_tab(self.active, lang);
+    }
+    pub fn toggle_subtitles(&mut self) {
+        let t = self.tab();
+        if t.data.subtitles.is_empty() {
+            return;
+        }
+        if t.subtitle_lang.is_some() {
+            self.set_subtitle(None);
+        } else {
+            let pick = if self.prefs.subtitle_lang != "off"
+                && t.data
+                    .subtitles
+                    .iter()
+                    .any(|s| s.lang == self.prefs.subtitle_lang)
+            {
+                self.prefs.subtitle_lang.clone()
+            } else {
+                t.data.subtitles[0].lang.clone()
+            };
+            self.set_subtitle(Some(pick));
+        }
+    }
+    fn apply_preferred_subtitle(&mut self, tab_idx: usize) {
+        let pref = self.prefs.subtitle_lang.clone();
+        if pref.is_empty() || pref == "off" {
+            return;
+        }
+        if self.tabs[tab_idx]
+            .data
+            .subtitles
+            .iter()
+            .any(|s| s.lang == pref)
+        {
+            self.load_subtitle_for_tab(tab_idx, Some(pref));
+        }
+    }
+    fn load_subtitle_for_tab(&mut self, tab_idx: usize, lang: Option<String>) {
+        let Some(t) = self.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        t.subtitle_lang = lang.clone();
+        t.subtitle_cues.clear();
+        t.subtitle_loading = false;
+        let Some(code) = lang else {
+            return;
+        };
+        let Some(track) = t.data.subtitles.iter().find(|s| s.lang == code).cloned() else {
+            t.subtitle_lang = None;
+            return;
+        };
+        let id = t.id;
+        t.subtitle_loading = true;
+        let tx = self.subs_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::subtitles::load_track(&track);
+            let _ = tx.send((id, code, result));
+            ctx.request_repaint();
+        });
+    }
+    pub fn open_offline(
+        &mut self,
+        file: String,
+        playlist: Option<crate::downloads::OfflinePlaylist>,
+    ) {
+        self.open(Page::Offline(file), false);
+        self.current().offline_playlist = playlist;
+    }
+    pub fn jump_offline_playlist(&mut self, index: usize) {
+        let Some(mut pl) = self.tab().offline_playlist.clone() else {
+            return;
+        };
+        if index >= pl.items.len() {
+            return;
+        }
+        pl.index = index;
+        let file = pl.items[index].file.clone();
+        self.open_offline(file, Some(pl));
+    }
     pub fn set_quality(&mut self, resolution: Option<u32>) {
         let cap = resolution.unwrap_or(self.prefs.quality);
         let t = self.current();
@@ -535,10 +627,19 @@ impl App {
         match p {
             Page::Offline(name) => {
                 self.current().busy = false;
+                let meta = self.db.offline_meta_for(&name);
+                let subs = crate::downloads::local_subtitles(&name, meta.as_ref());
+                let title = meta
+                    .as_ref()
+                    .map(|m| m.title.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| crate::downloads::display_title_from_filename(&name));
                 match crate::downloads::local(&name) {
                     Ok(streams) => {
-                        self.current().data.title = name.trim_end_matches(".mp4").to_owned();
+                        self.current().data.title = title;
                         self.current().data.streams = Some(streams);
+                        self.current().data.subtitles = subs;
+                        self.apply_preferred_subtitle(self.active);
                         self.start();
                     }
                     Err(e) => self.current().data.error = e.to_string(),
@@ -732,8 +833,28 @@ impl App {
     }
 
     pub fn drain(&mut self) {
-        if let Some(msg) = self.downloads.tick(&self.ctx) {
+        if let Some(msg) = self.downloads.tick(&self.ctx, &self.db) {
             self.notify(msg);
+        }
+        while let Ok((id, lang, result)) = self.subs_rx.try_recv() {
+            let Some(n) = self.tabs.iter().position(|t| t.id == id) else {
+                continue;
+            };
+            let t = &mut self.tabs[n];
+            if t.subtitle_lang.as_deref() != Some(lang.as_str()) {
+                continue;
+            }
+            t.subtitle_loading = false;
+            match result {
+                Ok(cues) => t.subtitle_cues = cues,
+                Err(_) => {
+                    t.subtitle_lang = None;
+                    t.subtitle_cues.clear();
+                    if n == self.active {
+                        self.notify("Could not load subtitles");
+                    }
+                }
+            }
         }
         if let Some(due) = self.extra.skip_deadline {
             if due <= Instant::now() {
@@ -862,7 +983,12 @@ impl App {
                         let _ = self.db.set_subscription_thumb(&d.channel_id, &d.avatar);
                     }
                     t.data = d;
-                    if n == self.active && !t.paused && t.data.streams.is_some() {
+                    let has_subs = !t.data.subtitles.is_empty();
+                    let should_start = n == self.active && !t.paused && t.data.streams.is_some();
+                    if has_subs {
+                        self.apply_preferred_subtitle(n);
+                    }
+                    if should_start {
                         self.start()
                     }
                 }
@@ -1069,7 +1195,11 @@ impl App {
                 self.current().paused = true;
                 self.current().pos = len;
                 self.record();
-                if let Some(i) = self.extra.queue.pop_front() {
+                if let Some(pl) = self.tab().offline_playlist.clone()
+                    && pl.index + 1 < pl.items.len()
+                {
+                    self.jump_offline_playlist(pl.index + 1);
+                } else if let Some(i) = self.extra.queue.pop_front() {
                     self.open(i.page(), false)
                 }
             } else if !self.tab().paused && self.last_save.elapsed().as_secs() >= 5 {
@@ -1085,37 +1215,50 @@ impl App {
             .sum()
     }
     pub fn thumb(&mut self, url: &str) -> Option<TextureHandle> {
-        if url.is_empty() {
-            return None;
-        }
         let id = self.tab().id;
-        if let Some(i) = self.textures.iter().position(|x| x.0 == id && x.1 == url) {
-            let entry = self.textures.remove(i)?;
-            let tex = entry.2.clone();
-            self.textures.push_back(entry);
-            return tex;
-        }
-        let url = url.to_string();
-        let room = if api::is_sheet(&url) {
-            self.pending
-                .iter()
-                .filter(|(_, u)| api::is_sheet(u))
-                .count()
-                < 2
-        } else {
-            self.pending.len() < 5
-        };
-        if room && self.pending.insert((id, url.clone())) {
-            let tx = self.images.clone();
-            let ctx = self.ctx.clone();
-            std::thread::spawn(move || {
-                let image = api::thumbnail(&url).ok();
-                let _ = tx.send((id, url, image));
-                ctx.request_repaint()
-            });
-        }
-        None
+        thumb_for(
+            id,
+            url,
+            &mut self.textures,
+            &mut self.pending,
+            &self.images,
+            &self.ctx,
+        )
     }
+}
+pub(crate) fn thumb_for(
+    id: u64,
+    url: &str,
+    textures: &mut VecDeque<(u64, String, Option<TextureHandle>)>,
+    pending: &mut HashSet<(u64, String)>,
+    images: &Sender<Bitmap>,
+    ctx: &Context,
+) -> Option<TextureHandle> {
+    if url.is_empty() {
+        return None;
+    }
+    if let Some(i) = textures.iter().position(|x| x.0 == id && x.1 == url) {
+        let entry = textures.remove(i)?;
+        let tex = entry.2.clone();
+        textures.push_back(entry);
+        return tex;
+    }
+    let url = url.to_string();
+    let room = if api::is_sheet(&url) {
+        pending.iter().filter(|(_, u)| api::is_sheet(u)).count() < 2
+    } else {
+        pending.len() < 8
+    };
+    if room && pending.insert((id, url.clone())) {
+        let tx = images.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let image = api::thumbnail(&url).ok();
+            let _ = tx.send((id, url, image));
+            ctx.request_repaint()
+        });
+    }
+    None
 }
 impl Drop for App {
     fn drop(&mut self) {

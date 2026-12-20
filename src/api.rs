@@ -75,6 +75,7 @@ impl Streams {
 pub struct Data {
     pub avatar: String,
     pub storyboard: Option<Storyboard>,
+    pub subtitles: Vec<crate::subtitles::Track>,
     pub title: String,
     pub items: Vec<Item>,
     pub video: Option<Item>,
@@ -198,6 +199,9 @@ fn post(method: &str, mut body: V, client: &str) -> Result<V> {
         .read_json()?)
 }
 pub fn thumbnail(url: &str) -> Result<eframe::egui::ColorImage> {
+    if let Some(local) = url.strip_prefix("local://") {
+        return local_thumbnail(std::path::Path::new(local));
+    }
     let url = if url.starts_with("//") {
         format!("https:{url}")
     } else {
@@ -211,6 +215,9 @@ pub fn thumbnail(url: &str) -> Result<eframe::egui::ColorImage> {
         .with_config()
         .limit(2 * 1024 * 1024)
         .read_to_vec()?;
+    decode_thumbnail_bytes(&bytes, is_sheet(&url))
+}
+fn decode_thumbnail_bytes(bytes: &[u8], sheet: bool) -> Result<eframe::egui::ColorImage> {
     // A small compressed file can expand to a very large allocation.
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
@@ -219,7 +226,7 @@ pub fn thumbnail(url: &str) -> Result<eframe::egui::ColorImage> {
     limits.max_alloc = Some(32 * 1024 * 1024);
     reader.limits(limits);
     let im = reader.decode()?;
-    let im = if is_sheet(&url) {
+    let im = if sheet {
         ensure!(im.width() <= 1024 && im.height() <= 1024);
         im.to_rgba8()
     } else {
@@ -229,6 +236,47 @@ pub fn thumbnail(url: &str) -> Result<eframe::egui::ColorImage> {
         [im.width() as _, im.height() as _],
         &im,
     ))
+}
+pub fn local_thumbnail(path: &std::path::Path) -> Result<eframe::egui::ColorImage> {
+    let meta = std::fs::metadata(path)?;
+    ensure!(meta.len() <= 2 * 1024 * 1024, "Thumbnail file is too large");
+    let bytes = std::fs::read(path)?;
+    decode_thumbnail_bytes(&bytes, false)
+}
+pub fn download_thumbnail_file(url: &str, dest: &std::path::Path) -> Result<()> {
+    let url = if url.starts_with("//") {
+        format!("https:{url}")
+    } else {
+        url.to_owned()
+    };
+    ensure!(url.starts_with("https://"));
+    let bytes = HTTP
+        .get(url.as_str())
+        .call()?
+        .body_mut()
+        .with_config()
+        .limit(2 * 1024 * 1024)
+        .read_to_vec()?;
+    // Validate the image decodes safely before writing it to disk.
+    let _ = decode_thumbnail_bytes(&bytes, false)?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = dest.with_extension("tmp");
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, dest)?;
+    Ok(())
+}
+pub fn caption_tracks(id: &str) -> Vec<crate::subtitles::Track> {
+    for client in ["IOS", "WEB"] {
+        if let Ok(r) = post("player", json!({"videoId": id}), client) {
+            let tracks = crate::subtitles::extract_tracks(&r);
+            if !tracks.is_empty() {
+                return tracks;
+            }
+        }
+    }
+    Vec::new()
 }
 fn s(v: &V) -> String {
     v.as_str().unwrap_or_default().into()
@@ -1097,6 +1145,10 @@ pub fn watch(
             }
             d.title = s(&v["title"]);
             d.description = s(&v["shortDescription"]);
+            let subs = crate::subtitles::extract_tracks(&r);
+            if subs.len() > d.subtitles.len() {
+                d.subtitles = subs;
+            }
             d.video = Some(Item {
                 id: id.into(),
                 title: d.title.clone(),

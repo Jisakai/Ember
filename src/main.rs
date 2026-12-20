@@ -10,6 +10,7 @@ mod polish;
 mod resume;
 mod store;
 mod style;
+mod subtitles;
 mod ui;
 include!("backdrop.rs");
 

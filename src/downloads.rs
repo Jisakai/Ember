@@ -1,18 +1,49 @@
 use crate::{
     model::Item,
-    style::{Palette, card},
+    store::{OfflineMeta, Store},
+    style::{ACCENT, Palette, bold, card, cover, elide, med, reg, rim, txt},
 };
 use eframe::egui::*;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{BufRead, BufReader},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc::{Receiver, channel},
+    sync::mpsc::{Receiver, Sender, channel},
     time::Duration,
 };
+
+#[derive(Clone, Debug)]
+pub struct OfflinePlaylistItem {
+    pub file: String,
+    pub title: String,
+    pub channel: String,
+    pub duration: String,
+    pub thumb_key: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct OfflinePlaylist {
+    pub list_id: i64,
+    pub list_name: String,
+    pub items: Vec<OfflinePlaylistItem>,
+    pub index: usize,
+}
+
+pub enum DownloadAction {
+    Play {
+        file: String,
+        playlist: Option<OfflinePlaylist>,
+    },
+    Notify(String),
+}
+
+enum AssetUpdate {
+    Meta(OfflineMeta),
+    Toast(String),
+}
 
 #[derive(Clone)]
 struct Job {
@@ -20,6 +51,7 @@ struct Job {
     cap: u32,
     audio_lang: String,
 }
+
 struct Active {
     job: Job,
     child: Child,
@@ -27,12 +59,13 @@ struct Active {
     status: String,
     cancelled: bool,
 }
+
 impl Drop for Active {
     fn drop(&mut self) {
         let _ = self.child.kill();
     }
 }
-#[derive(Default)]
+
 pub struct Downloads {
     queue: VecDeque<Job>,
     active: Option<Active>,
@@ -40,8 +73,41 @@ pub struct Downloads {
     files: Vec<PathBuf>,
     loaded: bool,
     error: Option<String>,
+    asset_tx: Sender<AssetUpdate>,
+    asset_rx: Receiver<AssetUpdate>,
+    backfill_attempted: HashSet<String>,
+    selected_list: Option<i64>,
+    new_list_name: String,
+    renaming_list: Option<i64>,
+    rename_draft: String,
+    confirm_delete_list: Option<i64>,
+    dragging: Option<(String, String)>,
 }
-fn folder() -> anyhow::Result<PathBuf> {
+
+impl Default for Downloads {
+    fn default() -> Self {
+        let (asset_tx, asset_rx) = channel();
+        Self {
+            queue: VecDeque::new(),
+            active: None,
+            failed: Vec::new(),
+            files: Vec::new(),
+            loaded: false,
+            error: None,
+            asset_tx,
+            asset_rx,
+            backfill_attempted: HashSet::new(),
+            selected_list: None,
+            new_list_name: String::new(),
+            renaming_list: None,
+            rename_draft: String::new(),
+            confirm_delete_list: None,
+            dragging: None,
+        }
+    }
+}
+
+pub fn folder() -> anyhow::Result<PathBuf> {
     let dirs = directories::UserDirs::new()
         .ok_or_else(|| anyhow::anyhow!("Windows profile unavailable"))?;
     Ok(dirs
@@ -50,6 +116,98 @@ fn folder() -> anyhow::Result<PathBuf> {
         .unwrap_or_else(|| dirs.home_dir().join("Downloads"))
         .join("Ember"))
 }
+
+pub fn video_id_from_filename(file_name: &str) -> Option<String> {
+    let stem = Path::new(file_name).file_stem()?.to_str()?;
+    let open = stem.rfind('[')?;
+    let rest = &stem[open + 1..];
+    let id = rest.strip_suffix(']')?;
+    (id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then(|| id.to_owned())
+}
+
+pub fn display_title_from_filename(file_name: &str) -> String {
+    let stem = Path::new(file_name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| file_name.to_owned());
+    if let Some(id) = video_id_from_filename(file_name) {
+        let suffix = format!(" [{id}]");
+        if let Some(stripped) = stem.strip_suffix(&suffix)
+            && !stripped.trim().is_empty()
+        {
+            return stripped.trim().to_owned();
+        }
+    }
+    stem
+}
+
+pub fn local_thumb_key(
+    downloads_dir: &Path,
+    file_name: &str,
+    meta: Option<&OfflineMeta>,
+) -> String {
+    if let Some(m) = meta
+        && !m.thumb_path.is_empty()
+        && Path::new(&m.thumb_path).is_file()
+    {
+        return format!("local://{}", m.thumb_path);
+    }
+    let video_id = meta
+        .map(|m| m.video_id.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| video_id_from_filename(file_name));
+    if let Some(id) = video_id {
+        let candidate = downloads_dir.join(".meta").join(format!("{id}.jpg"));
+        if candidate.is_file() {
+            return format!("local://{}", candidate.display());
+        }
+    }
+    String::new()
+}
+
+pub fn local_subtitles(
+    file_name: &str,
+    meta: Option<&OfflineMeta>,
+) -> Vec<crate::subtitles::Track> {
+    let mut tracks = Vec::new();
+    if let Some(m) = meta {
+        for (lang, path_str, auto) in [
+            ("en", &m.sub_en, m.sub_en_auto),
+            ("tr", &m.sub_tr, m.sub_tr_auto),
+        ] {
+            if !path_str.is_empty() {
+                let p = PathBuf::from(path_str);
+                if p.is_file() {
+                    tracks.push(crate::subtitles::Track {
+                        lang: lang.to_owned(),
+                        label: crate::subtitles::track_label(lang, auto),
+                        auto,
+                        source: crate::subtitles::TrackSource::File(p),
+                    });
+                }
+            }
+        }
+    }
+    if let Ok(dir) = folder() {
+        let video_id = meta
+            .map(|m| m.video_id.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| video_id_from_filename(file_name))
+            .unwrap_or_default();
+        for discovered in crate::subtitles::discover_local_tracks(&dir, file_name, &video_id) {
+            if !tracks.iter().any(|t| t.lang == discovered.lang) {
+                tracks.push(discovered);
+            }
+        }
+    }
+    tracks
+}
+
 fn scan(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     if !dir.exists() {
         return Ok(vec![]);
@@ -68,13 +226,42 @@ fn scan(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     files.sort_by(|a, b| b.0.cmp(&a.0));
     Ok(files.into_iter().map(|x| x.1).collect())
 }
-fn saved(files: &[PathBuf], id: &str) -> bool {
+
+fn find_saved_file(files: &[PathBuf], id: &str) -> Option<String> {
     let suffix = format!("[{id}]");
-    files.iter().any(|p| {
+    files.iter().find_map(|p| {
         p.file_stem()
             .is_some_and(|s| s.to_string_lossy().ends_with(&suffix))
+            .then(|| p.file_name()?.to_str().map(str::to_owned))
+            .flatten()
     })
 }
+
+fn saved(files: &[PathBuf], id: &str) -> bool {
+    find_saved_file(files, id).is_some()
+}
+
+fn save_thumbnail_for_id(meta_dir: &Path, id: &str, preferred_url: &str) -> String {
+    let dest = meta_dir.join(format!("{id}.jpg"));
+    if dest.is_file() {
+        return dest.to_string_lossy().into_owned();
+    }
+    let fallback_hq = format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg");
+    let fallback_mq = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+    let mut urls: Vec<&str> = Vec::new();
+    if !preferred_url.is_empty() {
+        urls.push(preferred_url);
+    }
+    urls.push(&fallback_hq);
+    urls.push(&fallback_mq);
+    for url in urls {
+        if crate::api::download_thumbnail_file(url, &dest).is_ok() {
+            return dest.to_string_lossy().into_owned();
+        }
+    }
+    String::new()
+}
+
 fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Active> {
     let id = &job.item.id;
     anyhow::ensure!(
@@ -174,6 +361,7 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
         cancelled: false,
     })
 }
+
 impl Downloads {
     fn refresh(&mut self) {
         self.loaded = true;
@@ -185,6 +373,86 @@ impl Downloads {
             Err(e) => self.error = Some(e.to_string()),
         }
     }
+
+    fn spawn_assets_fetch(&self, ctx: &Context, item: Item, file_name: String, notify_subs: bool) {
+        let Ok(dir) = folder() else {
+            return;
+        };
+        let tx = self.asset_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let meta_dir = dir.join(".meta");
+            let thumb_path = save_thumbnail_for_id(&meta_dir, &item.id, &item.thumb);
+            let subs = crate::subtitles::download_offline_subtitles(&item.id, &meta_dir);
+            let meta = OfflineMeta {
+                file: file_name,
+                video_id: item.id,
+                title: item.title,
+                channel: item.channel,
+                duration: item.duration,
+                thumb_path,
+                sub_en: subs.en_path.clone(),
+                sub_en_auto: subs.en_auto,
+                sub_tr: subs.tr_path.clone(),
+                sub_tr_auto: subs.tr_auto,
+            };
+            let _ = tx.send(AssetUpdate::Meta(meta));
+            if notify_subs {
+                let msg = match (!subs.en_path.is_empty(), !subs.tr_path.is_empty()) {
+                    (true, true) => "Saved English & Turkish subtitles",
+                    (true, false) => "Saved English subtitles",
+                    (false, true) => "Saved Turkish subtitles",
+                    (false, false) => "No English or Turkish subtitles available",
+                };
+                let _ = tx.send(AssetUpdate::Toast(msg.into()));
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_thumb_backfill(
+        &mut self,
+        ctx: &Context,
+        file_name: &str,
+        existing: Option<&OfflineMeta>,
+    ) {
+        if self.backfill_attempted.contains(file_name) {
+            return;
+        }
+        let Some(video_id) = existing
+            .map(|m| m.video_id.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| video_id_from_filename(file_name))
+        else {
+            return;
+        };
+        let Ok(dir) = folder() else {
+            return;
+        };
+        if dir.join(".meta").join(format!("{video_id}.jpg")).is_file() {
+            return;
+        }
+        self.backfill_attempted.insert(file_name.to_owned());
+        let mut meta = existing.cloned().unwrap_or_else(|| OfflineMeta {
+            file: file_name.to_owned(),
+            video_id: video_id.clone(),
+            title: display_title_from_filename(file_name),
+            ..Default::default()
+        });
+        meta.video_id = video_id.clone();
+        let tx = self.asset_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let meta_dir = dir.join(".meta");
+            let thumb_path = save_thumbnail_for_id(&meta_dir, &video_id, "");
+            if !thumb_path.is_empty() {
+                meta.thumb_path = thumb_path;
+                let _ = tx.send(AssetUpdate::Meta(meta));
+                ctx.request_repaint();
+            }
+        });
+    }
+
     pub fn enqueue(&mut self, item: &Item, cap: u32, audio_lang: &str) -> &'static str {
         self.refresh();
         if saved(&self.files, &item.id) {
@@ -207,59 +475,116 @@ impl Downloads {
         });
         "Added to Downloads"
     }
-    pub fn tick(&mut self, ctx: &Context) -> Option<&'static str> {
+
+    pub fn tick(&mut self, ctx: &Context, db: &Store) -> Option<String> {
+        let mut toast = None;
+        while let Ok(update) = self.asset_rx.try_recv() {
+            match update {
+                AssetUpdate::Meta(meta) => {
+                    let _ = db.save_offline_meta(&meta);
+                }
+                AssetUpdate::Toast(msg) => {
+                    toast = Some(msg);
+                }
+            }
+        }
         if let Some(a) = &mut self.active {
             ctx.request_repaint_after(Duration::from_millis(350));
             if let Some(s) = a.events.try_iter().last() {
                 a.status = s;
             }
             let ok = match a.child.try_wait() {
-                Ok(None) => return None,
+                Ok(None) => return toast,
                 Ok(Some(s)) => s.success(),
                 Err(_) => false,
             };
             let a = self.active.take().unwrap();
             self.refresh();
             if a.cancelled {
-                return Some("Download cancelled");
+                return Some("Download cancelled".into());
             }
-            if ok && saved(&self.files, &a.job.item.id) {
-                return Some("Saved to Downloads");
+            if ok && let Some(file_name) = find_saved_file(&self.files, &a.job.item.id) {
+                // Save initial metadata immediately and fetch thumbnail + EN/TR subtitles in background.
+                let _ = db.save_offline_meta(&OfflineMeta {
+                    file: file_name.clone(),
+                    video_id: a.job.item.id.clone(),
+                    title: a.job.item.title.clone(),
+                    channel: a.job.item.channel.clone(),
+                    duration: a.job.item.duration.clone(),
+                    ..Default::default()
+                });
+                self.spawn_assets_fetch(ctx, a.job.item, file_name, false);
+                return Some("Saved to Downloads".into());
             }
             self.failed.push(a.job.clone());
-            return Some("Download failed · Open Downloads to retry");
+            return Some("Download failed · Open Downloads to retry".into());
         }
-        let j = self.queue.pop_front()?;
-        ctx.request_repaint();
-        let start = || -> anyhow::Result<Active> {
-            let dir = folder()?;
-            let exe = std::env::current_exe()?;
-            launch(&j, &dir, exe.parent().unwrap(), ctx)
-        };
-        match start() {
-            Ok(a) => {
-                self.active = Some(a);
-                None
-            }
-            Err(e) => {
-                self.error = Some(e.to_string());
-                self.failed.push(j);
-                Some("Could not start download")
+        if let Some(j) = self.queue.pop_front() {
+            ctx.request_repaint();
+            let start = || -> anyhow::Result<Active> {
+                let dir = folder()?;
+                let exe = std::env::current_exe()?;
+                launch(&j, &dir, exe.parent().unwrap(), ctx)
+            };
+            match start() {
+                Ok(a) => {
+                    self.active = Some(a);
+                }
+                Err(e) => {
+                    self.error = Some(e.to_string());
+                    self.failed.push(j);
+                    return Some("Could not start download".into());
+                }
             }
         }
+        toast
     }
+
     fn open(&mut self, path: &Path) {
         let result = Command::new("explorer.exe").arg(path).spawn();
         if let Err(e) = result {
             self.error = Some(e.to_string());
         }
     }
-    pub fn show(&mut self, ui: &mut Ui) -> Option<String> {
+
+    fn reveal(&mut self, path: &Path) {
+        let arg = format!("/select,{}", path.display());
+        if let Err(e) = Command::new("explorer.exe").arg(arg).spawn() {
+            self.error = Some(e.to_string());
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        db: &Store,
+        mut thumb: impl FnMut(&str) -> Option<TextureHandle>,
+    ) -> Option<DownloadAction> {
         if !self.loaded {
             self.refresh();
         }
         let colors = Palette::for_ui(ui);
-        ui.add_space(10.);
+        let mut action: Option<DownloadAction> = None;
+        let lists = db.offline_lists().unwrap_or_default();
+        let memberships = db.offline_list_memberships().unwrap_or_default();
+        let meta_map = db.offline_meta_map().unwrap_or_default();
+        let downloads_dir = folder().unwrap_or_default();
+
+        if let Some(sel) = self.selected_list
+            && !lists.iter().any(|(id, _)| *id == sel)
+        {
+            self.selected_list = None;
+        }
+
+        // Map filename -> PathBuf for quick existence lookup.
+        let file_paths: HashMap<String, PathBuf> = self
+            .files
+            .iter()
+            .filter_map(|p| Some((p.file_name()?.to_str()?.to_owned(), p.clone())))
+            .collect();
+
+        // Top toolbar: Open folder, Refresh, New list creation.
+        ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
             if ui.button("Open folder").clicked() {
                 match folder().and_then(|dir| {
@@ -274,11 +599,44 @@ impl Downloads {
                 self.refresh();
             }
             ui.colored_label(colors.muted, "MP4  ·  Downloads / Ember");
+            ui.add_space(8.);
+            let enter = ui
+                .add(
+                    TextEdit::singleline(&mut self.new_list_name)
+                        .id(Id::unique("new-offline-list"))
+                        .hint_text("New list (e.g. DevVideos)…")
+                        .desired_width(180.),
+                )
+                .lost_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter));
+            if (ui
+                .add_enabled(
+                    !self.new_list_name.trim().is_empty(),
+                    Button::new("+ Create list"),
+                )
+                .clicked()
+                || enter)
+                && !self.new_list_name.trim().is_empty()
+            {
+                let name = self.new_list_name.trim().to_owned();
+                match db.create_offline_list(&name) {
+                    Ok(id) => {
+                        self.selected_list = Some(id);
+                        self.new_list_name.clear();
+                        action = Some(DownloadAction::Notify(format!("Created list {name}")));
+                    }
+                    Err(e) => self.error = Some(e.to_string()),
+                }
+            }
         });
         ui.add_space(10.);
+
         if let Some(e) = &self.error {
-            ui.label(e);
+            ui.colored_label(Color32::LIGHT_RED, e);
+            ui.add_space(6.);
         }
+
+        // Active / queued / failed download status.
         if let Some(a) = &mut self.active {
             card(ui).show(ui, |ui| {
                 ui.strong(&a.job.item.title);
@@ -296,6 +654,7 @@ impl Downloads {
                     }
                 });
             });
+            ui.add_space(6.);
         }
         self.queue.retain(|j| {
             ui.horizontal(|ui| {
@@ -320,38 +679,635 @@ impl Downloads {
             })
             .inner
         });
-        if self.files.is_empty()
+
+        // Custom list selector chips (also serve as drag-and-drop drop zones!).
+        let mut drop_target: Option<(i64, String)> = None;
+        let mut play_list_id: Option<i64> = None;
+        let pointer_pos = ui.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+        let dragging_active = self.dragging.is_some();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8., 6.);
+            let all_selected = self.selected_list.is_none();
+            let all_label = format!("All Downloads  ({})", self.files.len());
+            if ui
+                .add(
+                    Button::new(txt(
+                        &all_label,
+                        13.5,
+                        if all_selected {
+                            colors.white
+                        } else {
+                            colors.body
+                        },
+                    ))
+                    .corner_radius(16)
+                    .fill(if all_selected {
+                        colors.active
+                    } else {
+                        colors.tile
+                    })
+                    .stroke(Stroke::new(
+                        1.,
+                        if all_selected { ACCENT } else { colors.line },
+                    )),
+                )
+                .clicked()
+            {
+                self.selected_list = None;
+                self.confirm_delete_list = None;
+            }
+
+            for (id, name) in &lists {
+                let count = memberships
+                    .get(id)
+                    .map(|v| v.iter().filter(|f| file_paths.contains_key(*f)).count())
+                    .unwrap_or(0);
+                let selected = self.selected_list == Some(*id);
+                let label = format!("{name}  ({count})");
+                let btn = ui.add(
+                    Button::new(txt(
+                        &label,
+                        13.5,
+                        if selected { colors.white } else { colors.body },
+                    ))
+                    .corner_radius(16)
+                    .fill(if selected { colors.active } else { colors.tile })
+                    .stroke(Stroke::new(
+                        if dragging_active { 1.5 } else { 1. },
+                        if selected {
+                            ACCENT
+                        } else if dragging_active {
+                            Color32::from_rgba_unmultiplied(230, 25, 36, 130)
+                        } else {
+                            colors.line
+                        },
+                    )),
+                );
+                let drop_hover = dragging_active
+                    && pointer_pos.is_some_and(|pt| btn.rect.expand(4.).contains(pt));
+                if drop_hover {
+                    ui.painter().rect_stroke(
+                        btn.rect.expand(2.),
+                        18,
+                        Stroke::new(2., ACCENT),
+                        StrokeKind::Outside,
+                    );
+                    drop_target = Some((*id, name.clone()));
+                }
+                if btn.clicked() {
+                    self.selected_list = Some(*id);
+                    self.confirm_delete_list = None;
+                }
+                btn.context_menu(|ui| {
+                    ui.set_min_width(150.);
+                    if count > 0 && ui.button("Play list").clicked() {
+                        play_list_id = Some(*id);
+                        ui.close();
+                    }
+                    if ui.button("Rename list").clicked() {
+                        self.selected_list = Some(*id);
+                        self.renaming_list = Some(*id);
+                        self.rename_draft = name.clone();
+                        ui.close();
+                    }
+                    if ui.button(txt("Delete list", 14., ACCENT)).clicked() {
+                        self.selected_list = Some(*id);
+                        self.confirm_delete_list = Some(*id);
+                        ui.close();
+                    }
+                });
+            }
+        });
+        if dragging_active && !lists.is_empty() {
+            ui.add_space(4.);
+            ui.label(txt(
+                "Drop on a list above to add this video (files are not duplicated).",
+                12.5,
+                colors.muted,
+            ));
+        }
+        ui.add_space(10.);
+
+        // Build the ordered list of visible filenames for the active view.
+        let visible_files: Vec<String> = if let Some(list_id) = self.selected_list {
+            memberships
+                .get(&list_id)
+                .map(|v| {
+                    v.iter()
+                        .filter(|f| file_paths.contains_key(*f))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            self.files
+                .iter()
+                .filter_map(|p| Some(p.file_name()?.to_str()?.to_owned()))
+                .collect()
+        };
+
+        // Helper to build an OfflinePlaylist snapshot for a given custom list.
+        let make_playlist = |list_id: i64, start_index: usize| -> Option<OfflinePlaylist> {
+            let list_name = lists
+                .iter()
+                .find(|(id, _)| *id == list_id)
+                .map(|(_, n)| n.clone())?;
+            let files: Vec<String> = memberships
+                .get(&list_id)?
+                .iter()
+                .filter(|f| file_paths.contains_key(*f))
+                .cloned()
+                .collect();
+            if files.is_empty() {
+                return None;
+            }
+            let items = files
+                .into_iter()
+                .map(|file| {
+                    let meta = meta_map.get(&file);
+                    let title = meta
+                        .map(|m| m.title.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| display_title_from_filename(&file));
+                    let channel = meta.map(|m| m.channel.clone()).unwrap_or_default();
+                    let duration = meta.map(|m| m.duration.clone()).unwrap_or_default();
+                    let thumb_key = local_thumb_key(&downloads_dir, &file, meta);
+                    OfflinePlaylistItem {
+                        file,
+                        title,
+                        channel,
+                        duration,
+                        thumb_key,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let index = start_index.min(items.len().saturating_sub(1));
+            Some(OfflinePlaylist {
+                list_id,
+                list_name,
+                items,
+                index,
+            })
+        };
+
+        if let Some(pid) = play_list_id
+            && let Some(pl) = make_playlist(pid, 0)
+        {
+            let file = pl.items[0].file.clone();
+            action = Some(DownloadAction::Play {
+                file,
+                playlist: Some(pl),
+            });
+        }
+
+        // Custom list management header bar (Play all, Rename, Delete).
+        if let Some(list_id) = self.selected_list
+            && let Some((_, list_name)) = lists.iter().find(|(id, _)| *id == list_id)
+        {
+            card(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    if self.renaming_list == Some(list_id) {
+                        let enter = ui
+                            .add(
+                                TextEdit::singleline(&mut self.rename_draft)
+                                    .id(Id::unique("rename-offline-list"))
+                                    .desired_width(220.),
+                            )
+                            .lost_focus()
+                            && ui.input(|i| i.key_pressed(Key::Enter));
+                        if ui.button("Save").clicked() || enter {
+                            let next = self.rename_draft.trim().to_owned();
+                            if !next.is_empty() {
+                                match db.rename_offline_list(list_id, &next) {
+                                    Ok(()) => {
+                                        self.renaming_list = None;
+                                        action = Some(DownloadAction::Notify(format!(
+                                            "Renamed list to {next}"
+                                        )));
+                                    }
+                                    Err(e) => self.error = Some(e.to_string()),
+                                }
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.renaming_list = None;
+                        }
+                    } else {
+                        ui.label(txt(
+                            &format!("{list_name}  ·  {} video(s)", visible_files.len()),
+                            15.,
+                            colors.white,
+                        ));
+                        if !visible_files.is_empty()
+                            && ui.button(txt("▶ Play all", 14., ACCENT)).clicked()
+                            && let Some(pl) = make_playlist(list_id, 0)
+                        {
+                            let file = pl.items[0].file.clone();
+                            action = Some(DownloadAction::Play {
+                                file,
+                                playlist: Some(pl),
+                            });
+                        }
+                        if ui.button("Rename").clicked() {
+                            self.renaming_list = Some(list_id);
+                            self.rename_draft = list_name.clone();
+                        }
+                        if self.confirm_delete_list == Some(list_id) {
+                            ui.label(txt(
+                                "Delete list? (MP4 files stay in Downloads)",
+                                13.,
+                                colors.muted,
+                            ));
+                            if ui.button(txt("Confirm delete", 14., ACCENT)).clicked() {
+                                match db.delete_offline_list(list_id) {
+                                    Ok(()) => {
+                                        self.selected_list = None;
+                                        self.confirm_delete_list = None;
+                                        action = Some(DownloadAction::Notify(format!(
+                                            "Deleted list {list_name}"
+                                        )));
+                                    }
+                                    Err(e) => self.error = Some(e.to_string()),
+                                }
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.confirm_delete_list = None;
+                            }
+                        } else if ui.button("Delete list").clicked() {
+                            self.confirm_delete_list = Some(list_id);
+                        }
+                    }
+                });
+            });
+            ui.add_space(10.);
+        }
+
+        if visible_files.is_empty()
             && self.queue.is_empty()
             && self.active.is_none()
             && self.failed.is_empty()
         {
-            ui.add_space(24.);
-            ui.label("Select Download under a video or right-click a video card to save it here.");
+            ui.add_space(20.);
+            let empty = if self.selected_list.is_some() {
+                "This list is empty. Drag downloaded videos onto its tab above, or right-click a video and choose Add to list."
+            } else {
+                "Select Download under a video or right-click a video card to save it here."
+            };
+            ui.label(txt(empty, 14., colors.muted));
+            return action;
         }
-        let mut open = None;
-        for path in &self.files {
-            let title = path.file_stem().unwrap().to_string_lossy();
-            ui.add_space(6.);
-            card(ui).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("Play")
-                        .on_hover_text("Play offline in Ember")
-                        .clicked()
-                    {
-                        open = Some(path.clone());
+
+        // Responsive card grid with local thumbnails & drag-and-drop.
+        let gap = 18.;
+        let cols = (((ui.available_width() + gap) / 278.).floor() as usize).clamp(1, 7);
+        let width = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).floor();
+        let thumb_h = width * 9. / 16.;
+        let in_list = self.selected_list.is_some();
+        let row_height = thumb_h + 106. + if in_list { 36. } else { 0. };
+
+        let mut list_edit: Option<(i64, String, i64)> = None;
+        let mut toggle_membership: Option<(i64, String, String, bool)> = None;
+        let mut fetch_subs_for: Option<(String, String, String)> = None;
+        let mut reveal_path: Option<PathBuf> = None;
+
+        // Backfill missing local thumbnails lazily (max 4 per frame to stay light).
+        let mut backfilled = 0;
+
+        for (row_idx, chunk) in visible_files.chunks(cols).enumerate() {
+            let (area, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::hover());
+            if !ui.is_rect_visible(area) {
+                continue;
+            }
+            for (col_idx, file) in chunk.iter().enumerate() {
+                let global_idx = row_idx * cols + col_idx;
+                let pos = area.min + vec2((width + gap) * col_idx as f32, 0.);
+                let card_rect = Rect::from_min_size(pos, vec2(width, thumb_h + 90.));
+                if !ui.is_rect_visible(card_rect) {
+                    continue;
+                }
+                let meta = meta_map.get(file);
+                let title = meta
+                    .map(|m| m.title.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| display_title_from_filename(file));
+                let channel = meta.map(|m| m.channel.as_str()).unwrap_or("");
+                let duration = meta.map(|m| m.duration.as_str()).unwrap_or("");
+                let thumb_key = local_thumb_key(&downloads_dir, file, meta);
+                if thumb_key.is_empty() && backfilled < 4 {
+                    self.spawn_thumb_backfill(ui.ctx(), file, meta);
+                    backfilled += 1;
+                }
+                let local_subs = local_subtitles(file, meta);
+                let file_lists: Vec<String> = lists
+                    .iter()
+                    .filter(|(lid, _)| {
+                        memberships
+                            .get(lid)
+                            .is_some_and(|v| v.iter().any(|x| x == file))
+                    })
+                    .map(|(_, n)| n.clone())
+                    .collect();
+
+                let res = ui
+                    .interact(
+                        card_rect,
+                        ui.scope_id().with(("offline-card", row_idx, col_idx, file)),
+                        Sense::click_and_drag(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand);
+
+                if res.dragged() {
+                    let delta = ui.input(|i| {
+                        i.pointer
+                            .press_origin()
+                            .zip(i.pointer.interact_pos())
+                            .map(|(a, b)| a.distance(b))
+                            .unwrap_or(0.)
+                    });
+                    if delta > 6. && self.dragging.is_none() {
+                        self.dragging = Some((file.clone(), title.clone()));
                     }
-                    ui.add(Label::new(title.as_ref()).truncate())
-                        .on_hover_text(title.as_ref());
+                }
+
+                let p = ui.painter();
+                let is_dragged = self.dragging.as_ref().is_some_and(|(f, _)| f == file);
+                if res.hovered() || res.is_pointer_button_down_on() || is_dragged {
+                    p.rect_filled(
+                        card_rect.expand(6.),
+                        12,
+                        if is_dragged || res.is_pointer_button_down_on() {
+                            colors.active
+                        } else {
+                            colors.hover
+                        },
+                    );
+                }
+                let image = Rect::from_min_size(pos, vec2(width, thumb_h));
+                p.rect_filled(image, 8, colors.tile);
+                if !thumb_key.is_empty()
+                    && let Some(tex) = thumb(&thumb_key)
+                {
+                    cover(ui, &tex, image, 8);
+                } else {
+                    // Clean local placeholder when thumbnail is unavailable offline.
+                    p.circle_filled(image.center(), 20., Color32::from_black_alpha(120));
+                    p.add(Shape::convex_polygon(
+                        vec![
+                            image.center() + vec2(-5., -8.),
+                            image.center() + vec2(9., 0.),
+                            image.center() + vec2(-5., 8.),
+                        ],
+                        Color32::WHITE,
+                        Stroke::NONE,
+                    ));
+                }
+                rim(p, image, 8, res.hovered() || res.context_menu_opened());
+
+                // CC badge if local EN/TR subtitles exist.
+                if !local_subs.is_empty() {
+                    let cc_text = local_subs
+                        .iter()
+                        .map(|t| t.lang.to_ascii_uppercase())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    let cc_badge = format!("CC {cc_text}");
+                    let g = p.layout_no_wrap(cc_badge, bold(10.5), Color32::WHITE);
+                    let badge_pos = image.left_bottom() + vec2(8., -(g.size().y + 10.));
+                    p.rect_filled(
+                        Rect::from_min_size(badge_pos, g.size()).expand2(vec2(5., 2.5)),
+                        4,
+                        Color32::from_black_alpha(205),
+                    );
+                    p.galley(badge_pos, g, Color32::WHITE);
+                }
+                // Duration badge.
+                if !duration.is_empty() {
+                    let g = p.layout_no_wrap(duration.to_owned(), med(12.), Color32::WHITE);
+                    let dpos = image.right_bottom() - g.size() - vec2(11., 8.);
+                    p.rect_filled(
+                        Rect::from_min_size(dpos, g.size()).expand2(vec2(5., 3.)),
+                        4,
+                        Color32::from_black_alpha(205),
+                    );
+                    p.galley(dpos, g, Color32::WHITE);
+                }
+
+                // Title (2-line clamp) + channel / list tags.
+                let mut job =
+                    text::LayoutJob::simple(title.clone(), bold(14.5), colors.white, width - 4.);
+                job.wrap.max_rows = 2;
+                job.wrap.break_anywhere = true;
+                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                let sub_y = thumb_h + 10. + galley.size().y + 5.;
+                p.galley(pos + vec2(2., thumb_h + 10.), galley, colors.white);
+
+                let subtitle_line = if !channel.is_empty() && !file_lists.is_empty() {
+                    format!("{channel}  ·  {}", file_lists.join(", "))
+                } else if !file_lists.is_empty() {
+                    file_lists.join(" · ")
+                } else if !channel.is_empty() {
+                    channel.to_owned()
+                } else {
+                    "Offline MP4".into()
+                };
+                elide(
+                    ui,
+                    Rect::from_min_size(pos + vec2(2., sub_y), vec2(width - 4., 17.)),
+                    &subtitle_line,
+                    reg(12.5),
+                    colors.muted,
+                );
+
+                // Context menu: Play, Add/Move to list, Download subtitles, Reveal in folder.
+                res.context_menu(|ui| {
+                    ui.set_min_width(195.);
+                    let play_label = if self.selected_list.is_some() {
+                        "Play list from here"
+                    } else {
+                        "Play offline"
+                    };
+                    if ui.button(play_label).clicked() {
+                        let pl = self
+                            .selected_list
+                            .and_then(|lid| make_playlist(lid, global_idx));
+                        action = Some(DownloadAction::Play {
+                            file: file.clone(),
+                            playlist: pl,
+                        });
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.menu_button("Add to list", |ui| {
+                        ui.set_min_width(160.);
+                        if lists.is_empty() {
+                            ui.label(txt("Create a list above first", 12.5, colors.muted));
+                        } else {
+                            for (lid, lname) in &lists {
+                                let member = memberships
+                                    .get(lid)
+                                    .is_some_and(|v| v.iter().any(|x| x == file));
+                                let text = if member {
+                                    format!("✓  {lname}")
+                                } else {
+                                    format!("    {lname}")
+                                };
+                                if ui.button(text).clicked() {
+                                    toggle_membership =
+                                        Some((*lid, lname.clone(), file.clone(), member));
+                                    ui.close();
+                                }
+                            }
+                        }
+                    });
+                    if let Some(lid) = self.selected_list
+                        && ui.button("Remove from this list").clicked()
+                    {
+                        list_edit = Some((lid, file.clone(), 0));
+                        ui.close();
+                    }
+                    if let Some(vid) = meta
+                        .map(|m| m.video_id.clone())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| video_id_from_filename(file))
+                        && ui.button("Download subtitles (EN/TR)").clicked()
+                    {
+                        fetch_subs_for = Some((file.clone(), vid, title.clone()));
+                        ui.close();
+                    }
+                    if let Some(path) = file_paths.get(file)
+                        && ui.button("Show in folder").clicked()
+                    {
+                        reveal_path = Some(path.clone());
+                        ui.close();
+                    }
                 });
-            });
+
+                if res.clicked() {
+                    let pl = self
+                        .selected_list
+                        .and_then(|lid| make_playlist(lid, global_idx));
+                    action = Some(DownloadAction::Play {
+                        file: file.clone(),
+                        playlist: pl,
+                    });
+                }
+
+                // Inline reorder / remove controls when viewing a custom list.
+                if let Some(lid) = self.selected_list {
+                    ui.scope_builder(
+                        UiBuilder::new().max_rect(Rect::from_min_size(
+                            card_rect.left_bottom(),
+                            vec2(width, 32.),
+                        )),
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                for (lbl, dir) in [("Earlier", -1), ("Later", 1), ("Remove", 0)] {
+                                    if ui.button(lbl).clicked() {
+                                        list_edit = Some((lid, file.clone(), dir));
+                                    }
+                                }
+                            });
+                        },
+                    );
+                }
+            }
         }
-        open.and_then(|path| path.file_name()?.to_str().map(str::to_owned))
+
+        // Render floating drag ghost & handle drop release.
+        if let Some((drag_file, drag_title)) = self.dragging.clone() {
+            if let Some(pt) = pointer_pos {
+                Area::new(Id::unique("offline-drag-ghost"))
+                    .fixed_pos(pt + vec2(14., 12.))
+                    .order(Order::Tooltip)
+                    .interactable(false)
+                    .show(ui.ctx(), |ui| {
+                        Frame::NONE
+                            .fill(colors.raised)
+                            .stroke(Stroke::new(1.5, ACCENT))
+                            .corner_radius(10)
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                let hint = if let Some((_, ref target_name)) = drop_target {
+                                    format!("Add to {target_name}")
+                                } else {
+                                    "Drag onto a list above".into()
+                                };
+                                ui.label(txt(&drag_title, 13., colors.white));
+                                ui.label(txt(&hint, 11.5, ACCENT));
+                            });
+                    });
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.dragging = None;
+                if let Some((lid, lname)) = drop_target {
+                    match db.add_to_offline_list(lid, &drag_file) {
+                        Ok(true) => {
+                            action = Some(DownloadAction::Notify(format!("Added to {lname}")));
+                        }
+                        Ok(false) => {
+                            action = Some(DownloadAction::Notify(format!("Already in {lname}")));
+                        }
+                        Err(e) => self.error = Some(e.to_string()),
+                    }
+                }
+            } else {
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            }
+        }
+
+        if let Some((lid, lname, file, was_member)) = toggle_membership {
+            let res = if was_member {
+                db.remove_from_offline_list(lid, &file).map(|()| false)
+            } else {
+                db.add_to_offline_list(lid, &file)
+            };
+            match res {
+                Ok(added) => {
+                    action = Some(DownloadAction::Notify(if added {
+                        format!("Added to {lname}")
+                    } else if was_member {
+                        format!("Removed from {lname}")
+                    } else {
+                        format!("Already in {lname}")
+                    }));
+                }
+                Err(e) => self.error = Some(e.to_string()),
+            }
+        }
+        if let Some((lid, file, dir)) = list_edit {
+            if let Err(e) = db.move_offline_list_item(lid, &file, dir) {
+                self.error = Some(e.to_string());
+            } else if dir == 0 {
+                action = Some(DownloadAction::Notify("Removed from list".into()));
+            }
+        }
+        if let Some((file, vid, title)) = fetch_subs_for {
+            let existing = meta_map.get(&file);
+            let item = Item {
+                id: vid,
+                title,
+                channel: existing.map(|m| m.channel.clone()).unwrap_or_default(),
+                duration: existing.map(|m| m.duration.clone()).unwrap_or_default(),
+                ..Default::default()
+            };
+            self.spawn_assets_fetch(ui.ctx(), item, file, true);
+            action = Some(DownloadAction::Notify("Fetching EN/TR subtitles…".into()));
+        }
+        if let Some(path) = reveal_path {
+            self.reveal(&path);
+        }
+
+        action
     }
 }
+
 pub fn local(name: &str) -> anyhow::Result<crate::api::Streams> {
     local_in(&folder()?, name)
 }
+
 fn local_in(dir: &Path, name: &str) -> anyhow::Result<crate::api::Streams> {
     let path = scan(dir)?
         .into_iter()
@@ -365,9 +1321,11 @@ fn local_in(dir: &Path, name: &str) -> anyhow::Result<crate::api::Streams> {
         choices: Default::default(),
     })
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     #[ignore = "Requires a downloaded test MP4 and audio device"]
     fn offline_playback() -> anyhow::Result<()> {
@@ -408,10 +1366,38 @@ mod tests {
         }
         Ok(())
     }
+
     #[test]
-    fn detects_saved_videos() {
+    fn detects_saved_videos_and_metadata() {
         let files = vec![PathBuf::from("Example [aqz-KE-bpKQ].mp4")];
         assert!(saved(&files, "aqz-KE-bpKQ"));
-        assert!(!saved(&files, "another"));
+        assert_eq!(
+            video_id_from_filename("Example [aqz-KE-bpKQ].mp4").as_deref(),
+            Some("aqz-KE-bpKQ")
+        );
+        assert_eq!(
+            display_title_from_filename("Example [aqz-KE-bpKQ].mp4"),
+            "Example"
+        );
+        assert_eq!(video_id_from_filename("plain.mp4"), None);
+    }
+
+    #[test]
+    fn resolves_local_thumbnail_key() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "ember-thumb-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let meta = dir.join(".meta");
+        fs::create_dir_all(&meta)?;
+        let img = meta.join("aqz-KE-bpKQ.jpg");
+        fs::write(&img, b"fakejpg")?;
+        let key = local_thumb_key(&dir, "Big Buck Bunny [aqz-KE-bpKQ].mp4", None);
+        assert_eq!(key, format!("local://{}", img.display()));
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

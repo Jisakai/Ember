@@ -25,6 +25,7 @@ pub struct Settings {
     pub origin: Option<[f32; 2]>,
     pub quality: u32,
     pub audio_lang: String,
+    pub subtitle_lang: String,
     pub reduced: bool,
     pub light: bool,
     pub solid: bool,
@@ -57,6 +58,7 @@ impl Default for Settings {
             origin: None,
             quality: 1080,
             audio_lang: "original".into(),
+            subtitle_lang: "off".into(),
             reduced: false,
             light: false,
             solid: false,
@@ -121,6 +123,19 @@ pub struct Store {
     db: Connection,
     path: PathBuf,
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OfflineMeta {
+    pub file: String,
+    pub video_id: String,
+    pub title: String,
+    pub channel: String,
+    pub duration: String,
+    pub thumb_path: String,
+    pub sub_en: String,
+    pub sub_en_auto: bool,
+    pub sub_tr: String,
+    pub sub_tr_auto: bool,
+}
 #[derive(Default)]
 pub struct Profile {
     pub boosted: Vec<String>,
@@ -138,6 +153,9 @@ impl Store {
  CREATE TABLE IF NOT EXISTS playlist_items(list INTEGER REFERENCES playlists ON DELETE CASCADE,id TEXT,data TEXT,rank INTEGER,PRIMARY KEY(list,id));
  CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,data TEXT,watched_at INTEGER,position_sec REAL,duration_sec REAL);
  CREATE TABLE IF NOT EXISTS cache(key TEXT PRIMARY KEY,data TEXT,expires INTEGER);
+ CREATE TABLE IF NOT EXISTS offline_lists(id INTEGER PRIMARY KEY,name TEXT UNIQUE COLLATE NOCASE NOT NULL);
+ CREATE TABLE IF NOT EXISTS offline_list_items(list INTEGER REFERENCES offline_lists ON DELETE CASCADE,file TEXT NOT NULL,rank INTEGER NOT NULL,PRIMARY KEY(list,file));
+ CREATE TABLE IF NOT EXISTS offline_meta(file TEXT PRIMARY KEY,video_id TEXT NOT NULL DEFAULT '',title TEXT NOT NULL DEFAULT '',channel TEXT NOT NULL DEFAULT '',duration TEXT NOT NULL DEFAULT '',thumb_path TEXT NOT NULL DEFAULT '',sub_en TEXT NOT NULL DEFAULT '',sub_en_auto INTEGER NOT NULL DEFAULT 0,sub_tr TEXT NOT NULL DEFAULT '',sub_tr_auto INTEGER NOT NULL DEFAULT 0);
  DELETE FROM cache WHERE expires<unixepoch();")?;
         let has_thumb = db
             .prepare("PRAGMA table_info(subscriptions)")?
@@ -224,6 +242,158 @@ impl Store {
                 .execute("UPDATE subscriptions SET thumb=? WHERE id=?", [thumb, id])?;
         }
         Ok(())
+    }
+    pub fn offline_lists(&self) -> Result<Vec<(i64, String)>> {
+        Ok(self
+            .db
+            .prepare("SELECT id,name FROM offline_lists ORDER BY name COLLATE NOCASE")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn create_offline_list(&self, name: &str) -> Result<i64> {
+        let name = name.trim();
+        anyhow::ensure!(!name.is_empty(), "Enter a list name");
+        self.db
+            .execute("INSERT INTO offline_lists(name) VALUES(?)", [name])?;
+        Ok(self.db.last_insert_rowid())
+    }
+    pub fn rename_offline_list(&self, id: i64, name: &str) -> Result<()> {
+        let name = name.trim();
+        anyhow::ensure!(!name.is_empty(), "Enter a list name");
+        self.db.execute(
+            "UPDATE offline_lists SET name=? WHERE id=?",
+            params![name, id],
+        )?;
+        Ok(())
+    }
+    pub fn delete_offline_list(&self, id: i64) -> Result<()> {
+        self.db
+            .execute("DELETE FROM offline_lists WHERE id=?", [id])?;
+        Ok(())
+    }
+    pub fn offline_list_files(&self, list: i64) -> Result<Vec<String>> {
+        Ok(self
+            .db
+            .prepare("SELECT file FROM offline_list_items WHERE list=? ORDER BY rank, file COLLATE NOCASE")?
+            .query_map([list], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn offline_list_memberships(&self) -> Result<HashMap<i64, Vec<String>>> {
+        let mut map: HashMap<i64, Vec<String>> = HashMap::new();
+        let mut st = self.db.prepare(
+            "SELECT list,file FROM offline_list_items ORDER BY rank, file COLLATE NOCASE",
+        )?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let list: i64 = r.get(0)?;
+            let file: String = r.get(1)?;
+            map.entry(list).or_default().push(file);
+        }
+        Ok(map)
+    }
+    pub fn add_to_offline_list(&self, list: i64, file: &str) -> Result<bool> {
+        let changed = self.db.execute(
+            "INSERT OR IGNORE INTO offline_list_items SELECT ?1,?2,COALESCE(MAX(rank),0)+1 FROM offline_list_items WHERE list=?1",
+            params![list, file],
+        )?;
+        Ok(changed > 0)
+    }
+    pub fn remove_from_offline_list(&self, list: i64, file: &str) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM offline_list_items WHERE list=? AND file=?",
+            params![list, file],
+        )?;
+        Ok(())
+    }
+    pub fn move_offline_list_item(&self, list: i64, file: &str, dir: i64) -> Result<()> {
+        if dir == 0 {
+            return self.remove_from_offline_list(list, file);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        let rank: i64 = tx.query_row(
+            "SELECT rank FROM offline_list_items WHERE list=? AND file=?",
+            params![list, file],
+            |r| r.get(0),
+        )?;
+        let next: Option<i64> = tx
+            .query_row(
+                "SELECT rank FROM offline_list_items WHERE list=?1 AND (rank-?2)*?3>0 ORDER BY abs(rank-?2) LIMIT 1",
+                params![list, rank, dir],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(n) = next {
+            tx.execute(
+                "UPDATE offline_list_items SET rank=CASE rank WHEN ?2 THEN ?3 ELSE ?2 END WHERE list=?1 AND rank IN (?2,?3)",
+                params![list, rank, n],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn save_offline_meta(&self, m: &OfflineMeta) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO offline_meta(file,video_id,title,channel,duration,thumb_path,sub_en,sub_en_auto,sub_tr,sub_tr_auto)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                m.file,
+                m.video_id,
+                m.title,
+                m.channel,
+                m.duration,
+                m.thumb_path,
+                m.sub_en,
+                i64::from(m.sub_en_auto),
+                m.sub_tr,
+                i64::from(m.sub_tr_auto),
+            ],
+        )?;
+        Ok(())
+    }
+    pub fn offline_meta_map(&self) -> Result<HashMap<String, OfflineMeta>> {
+        let mut out = HashMap::new();
+        let mut st = self.db.prepare(
+            "SELECT file,video_id,title,channel,duration,thumb_path,sub_en,sub_en_auto,sub_tr,sub_tr_auto FROM offline_meta",
+        )?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let m = OfflineMeta {
+                file: r.get(0)?,
+                video_id: r.get(1)?,
+                title: r.get(2)?,
+                channel: r.get(3)?,
+                duration: r.get(4)?,
+                thumb_path: r.get(5)?,
+                sub_en: r.get(6)?,
+                sub_en_auto: r.get::<_, i64>(7)? != 0,
+                sub_tr: r.get(8)?,
+                sub_tr_auto: r.get::<_, i64>(9)? != 0,
+            };
+            out.insert(m.file.clone(), m);
+        }
+        Ok(out)
+    }
+    pub fn offline_meta_for(&self, file: &str) -> Option<OfflineMeta> {
+        self.db
+            .query_row(
+                "SELECT file,video_id,title,channel,duration,thumb_path,sub_en,sub_en_auto,sub_tr,sub_tr_auto FROM offline_meta WHERE file=?",
+                [file],
+                |r| {
+                    Ok(OfflineMeta {
+                        file: r.get(0)?,
+                        video_id: r.get(1)?,
+                        title: r.get(2)?,
+                        channel: r.get(3)?,
+                        duration: r.get(4)?,
+                        thumb_path: r.get(5)?,
+                        sub_en: r.get(6)?,
+                        sub_en_auto: r.get::<_, i64>(7)? != 0,
+                        sub_tr: r.get(8)?,
+                        sub_tr_auto: r.get::<_, i64>(9)? != 0,
+                    })
+                },
+            )
+            .ok()
     }
     pub fn lists(&self) -> Result<Vec<(i64, String)>> {
         Ok(self
@@ -548,6 +718,54 @@ mod tests {
             db.items(&Page::Subscriptions)?[0].thumb,
             "https://yt3.ggpht.com/legacy"
         );
+        drop(db);
+        std::fs::remove_file(path.join("library.sqlite3"))?;
+        std::fs::remove_dir(path)?;
+        Ok(())
+    }
+    #[test]
+    fn offline_lists_and_metadata() -> Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "ember-offline-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let db = Store::open(&path)?;
+        let dev = db.create_offline_list("DevVideos")?;
+        let flight = db.create_offline_list("Flight")?;
+        assert!(db.add_to_offline_list(dev, "Rust [aqz-KE-bpKQ].mp4")?);
+        assert!(!db.add_to_offline_list(dev, "Rust [aqz-KE-bpKQ].mp4")?);
+        assert!(db.add_to_offline_list(dev, "Systems [bbbbbbbbbbb].mp4")?);
+        assert!(db.add_to_offline_list(flight, "Rust [aqz-KE-bpKQ].mp4")?);
+        db.move_offline_list_item(dev, "Systems [bbbbbbbbbbb].mp4", -1)?;
+        assert_eq!(
+            db.offline_list_files(dev)?,
+            ["Systems [bbbbbbbbbbb].mp4", "Rust [aqz-KE-bpKQ].mp4"]
+        );
+        db.rename_offline_list(dev, "Dev Talks")?;
+        assert_eq!(
+            db.offline_lists()?,
+            vec![(dev, "Dev Talks".into()), (flight, "Flight".into())]
+        );
+        let meta = OfflineMeta {
+            file: "Rust [aqz-KE-bpKQ].mp4".into(),
+            video_id: "aqz-KE-bpKQ".into(),
+            title: "Rust Talk".into(),
+            channel: "Rust".into(),
+            duration: "10:00".into(),
+            thumb_path: "C:/tmp/aqz-KE-bpKQ.jpg".into(),
+            sub_en: "C:/tmp/aqz-KE-bpKQ.en.vtt".into(),
+            sub_en_auto: false,
+            sub_tr: "C:/tmp/aqz-KE-bpKQ.tr.auto.vtt".into(),
+            sub_tr_auto: true,
+        };
+        db.save_offline_meta(&meta)?;
+        assert_eq!(db.offline_meta_for(&meta.file), Some(meta));
+        db.delete_offline_list(dev)?;
+        assert_eq!(db.offline_lists()?, vec![(flight, "Flight".into())]);
+        assert_eq!(db.offline_list_files(flight)?, ["Rust [aqz-KE-bpKQ].mp4"]);
         drop(db);
         std::fs::remove_file(path.join("library.sqlite3"))?;
         std::fs::remove_dir(path)?;

@@ -127,6 +127,9 @@ impl App {
             if key(Modifiers::NONE, Key::M) {
                 self.mute()
             }
+            if key(Modifiers::NONE, Key::C) {
+                self.toggle_subtitles()
+            }
             if key(Modifiers::NONE, Key::Space) {
                 self.play_pause()
             }
@@ -826,7 +829,7 @@ impl App {
             });
         }
         if show(
-            "playback speed ambient theater automatic recovery quality audio voice dub language original fullscreen client resolver yt-dlp volume prepare",
+            "playback speed ambient theater automatic recovery quality audio voice dub language original subtitles captions cc fullscreen client resolver yt-dlp volume prepare",
         ) {
             ui.add_space(12.);
             card(ui).show(ui, |ui| {
@@ -866,6 +869,18 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
             });
             ui.label(txt(
                 "Always plays the video’s original voice by default. Pick a language to prefer dubbed audio when available.",
+                13.,
+                colors.muted,
+            ));
+            ui.add_space(6.);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Default subtitles");
+                for (code, label) in crate::subtitles::SUBTITLE_LANGS {
+                    ui.selectable_value(&mut self.prefs.subtitle_lang, code.into(), label);
+                }
+            });
+            ui.label(txt(
+                "Off by default. Switch English or Turkish captions in the player with CC or press C.",
                 13.,
                 colors.muted,
             ));
@@ -1123,8 +1138,27 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
         let page = self.tab().page.clone();
         if page == Page::Downloads {
             heading(ui, "Downloads");
-            if let Some(name) = self.downloads.show(ui) {
-                self.open(Page::Offline(name), false);
+            ui.add_space(10.);
+            let id = self.tab().id;
+            let action = self.downloads.show(ui, &self.db, |url| {
+                crate::app::thumb_for(
+                    id,
+                    url,
+                    &mut self.textures,
+                    &mut self.pending,
+                    &self.images,
+                    &self.ctx,
+                )
+            });
+            if let Some(action) = action {
+                match action {
+                    crate::downloads::DownloadAction::Play { file, playlist } => {
+                        self.open_offline(file, playlist);
+                    }
+                    crate::downloads::DownloadAction::Notify(msg) => {
+                        self.notify(msg);
+                    }
+                }
             }
             return;
         }
@@ -1346,6 +1380,147 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
             self.start()
         }
     }
+    fn offline_playlist_panel(&mut self, ui: &mut Ui, width: f32) {
+        let Some(pl) = self.tab().offline_playlist.clone() else {
+            return;
+        };
+        let colors = Palette::for_ui(ui);
+        let mut jump = None;
+        let mut back = false;
+        card(ui).show(ui, |ui| {
+            ui.set_width((width - 28.).max(180.));
+            ui.horizontal(|ui| {
+                cap(ui, "OFFLINE PLAYLIST");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(txt(
+                        &format!("{} / {}", pl.index + 1, pl.items.len()),
+                        12.5,
+                        colors.muted,
+                    ));
+                });
+            });
+            ui.add_space(2.);
+            ui.add(
+                Label::new(
+                    RichText::new(&pl.list_name)
+                        .font(bold(16.))
+                        .color(colors.white),
+                )
+                .truncate(),
+            );
+            ui.add_space(6.);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(pl.index > 0, Button::new("Prev")).clicked() {
+                    jump = Some(pl.index - 1);
+                }
+                if ui
+                    .add_enabled(pl.index + 1 < pl.items.len(), Button::new("Next"))
+                    .clicked()
+                {
+                    jump = Some(pl.index + 1);
+                }
+                if ui.button("All downloads").clicked() {
+                    back = true;
+                }
+            });
+            ui.add_space(8.);
+            rule(ui);
+            ui.add_space(6.);
+            ScrollArea::vertical()
+                .id_salt(("offline-playlist-scroll", pl.list_id))
+                .max_height(520.)
+                .show(ui, |ui| {
+                    let row_w = ui.available_width().max(160.);
+                    for (idx, item) in pl.items.iter().enumerate() {
+                        let active = idx == pl.index;
+                        let (r, res) = ui.allocate_exact_size(vec2(row_w, 58.), Sense::click());
+                        let p = ui.painter();
+                        if active || res.hovered() {
+                            p.rect_filled(r, 8, if active { colors.active } else { colors.hover });
+                        }
+                        if active {
+                            rim(p, r, 8, true);
+                        }
+                        p.text(
+                            pos2(r.left() + 12., r.center().y),
+                            Align2::CENTER_CENTER,
+                            if active {
+                                "▶".into()
+                            } else {
+                                format!("{}", idx + 1)
+                            },
+                            med(12.),
+                            if active { ACCENT } else { colors.muted },
+                        );
+                        let thumb_r =
+                            Rect::from_min_size(pos2(r.left() + 24., r.top() + 5.), vec2(84., 48.));
+                        p.rect_filled(thumb_r, 6, colors.tile);
+                        if let Some(tex) = self.thumb(&item.thumb_key) {
+                            cover(ui, &tex, thumb_r, 6);
+                        } else {
+                            let c = thumb_r.center();
+                            p.add(Shape::convex_polygon(
+                                vec![c + vec2(-4., -6.), c + vec2(6., 0.), c + vec2(-4., 6.)],
+                                colors.muted,
+                                Stroke::NONE,
+                            ));
+                        }
+                        if !item.duration.is_empty() {
+                            let dg =
+                                ui.painter()
+                                    .layout_no_wrap(item.duration.clone(), med(10.), WHITE);
+                            let bw = (dg.size().x + 8.).min(thumb_r.width() - 4.);
+                            let badge = Rect::from_min_max(
+                                pos2(thumb_r.right() - bw - 2., thumb_r.bottom() - 15.),
+                                thumb_r.right_bottom() - vec2(2., 2.),
+                            );
+                            ui.painter()
+                                .rect_filled(badge, 3, Color32::from_black_alpha(196));
+                            ui.painter().galley(
+                                pos2(
+                                    badge.center().x - dg.size().x * 0.5,
+                                    badge.center().y - dg.size().y * 0.5,
+                                ),
+                                dg,
+                                WHITE,
+                            );
+                        }
+                        let text_x = thumb_r.right() + 9.;
+                        let text_w = (r.right() - text_x - 6.).max(40.);
+                        elide(
+                            ui,
+                            Rect::from_min_size(pos2(text_x, r.top() + 9.), vec2(text_w, 20.)),
+                            &item.title,
+                            med(13.5),
+                            if active { colors.white } else { colors.body },
+                        );
+                        let sub = if !item.channel.is_empty() {
+                            item.channel.as_str()
+                        } else if active {
+                            "Playing now"
+                        } else {
+                            "Offline video"
+                        };
+                        elide(
+                            ui,
+                            Rect::from_min_size(pos2(text_x, r.top() + 31.), vec2(text_w, 18.)),
+                            sub,
+                            reg(12.),
+                            if active { ACCENT } else { colors.muted },
+                        );
+                        if res.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            jump = Some(idx);
+                        }
+                        ui.add_space(3.);
+                    }
+                });
+        });
+        if let Some(idx) = jump {
+            self.jump_offline_playlist(idx);
+        } else if back {
+            self.open(Page::Downloads, false);
+        }
+    }
     fn watch(&mut self, ui: &mut Ui) {
         if self.extra.pip {
             heading(ui, self.tab().title());
@@ -1362,7 +1537,10 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                 ui.label(time(self.tab().pos));
             });
             ui.add_space(16.);
-            if !self.tab().data.items.is_empty() {
+            if self.tab().offline_playlist.is_some() {
+                let w = ui.available_width();
+                self.offline_playlist_panel(ui, w);
+            } else if !self.tab().data.items.is_empty() {
                 heading(ui, "Up next");
                 self.results_grid(ui, None);
             }
@@ -1378,26 +1556,34 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                     self.video(ui);
                 });
                 ui.add_space(8.);
-                if self.tab().id == id && !self.tab().data.items.is_empty() {
-                    ui.vertical(|ui| {
-                        ui.set_width(side);
-                        cap(ui, "UP NEXT");
-                        ui.add_space(10.);
-                        self.results_grid(ui, None);
-                    });
+                if self.tab().id == id {
+                    if self.tab().offline_playlist.is_some() {
+                        ui.vertical(|ui| {
+                            ui.set_width(side);
+                            self.offline_playlist_panel(ui, side);
+                        });
+                    } else if !self.tab().data.items.is_empty() {
+                        ui.vertical(|ui| {
+                            ui.set_width(side);
+                            cap(ui, "UP NEXT");
+                            ui.add_space(10.);
+                            self.results_grid(ui, None);
+                        });
+                    }
                 }
             });
         } else {
             self.video(ui);
-            if !self.full
-                && !self.extra.pip
-                && self.tab().id == id
-                && !self.tab().data.items.is_empty()
-            {
-                ui.add_space(22.);
-                heading(ui, "Up next");
-                ui.add_space(14.);
-                self.results_grid(ui, None);
+            if !self.full && !self.extra.pip && self.tab().id == id {
+                if self.tab().offline_playlist.is_some() {
+                    ui.add_space(18.);
+                    self.offline_playlist_panel(ui, w);
+                } else if !self.tab().data.items.is_empty() {
+                    ui.add_space(22.);
+                    heading(ui, "Up next");
+                    ui.add_space(14.);
+                    self.results_grid(ui, None);
+                }
             }
         }
     }
@@ -1560,7 +1746,34 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
             if !self.full && !self.extra.pip {
                 ui.add_space(12.);
                 heading(ui, self.tab().title());
-                if ui.button("Back to Downloads").clicked() {
+                ui.add_space(6.);
+                let pl = self.tab().offline_playlist.clone();
+                let mut jump = None;
+                let mut go_downloads = false;
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(pl) = &pl {
+                        if ui.add_enabled(pl.index > 0, Button::new("Prev")).clicked() {
+                            jump = Some(pl.index - 1);
+                        }
+                        if ui
+                            .add_enabled(pl.index + 1 < pl.items.len(), Button::new("Next"))
+                            .clicked()
+                        {
+                            jump = Some(pl.index + 1);
+                        }
+                        ui.label(txt(
+                            &format!("{}  ·  {} / {}", pl.list_name, pl.index + 1, pl.items.len()),
+                            13.,
+                            colors.muted,
+                        ));
+                    }
+                    if ui.button("Back to Downloads").clicked() {
+                        go_downloads = true;
+                    }
+                });
+                if let Some(idx) = jump {
+                    self.jump_offline_playlist(idx);
+                } else if go_downloads {
                     self.open(Page::Downloads, false);
                 }
             }
@@ -2136,6 +2349,7 @@ mod tests {
         assert_eq!(app.tab().page, Page::Settings);
         app.close(0);
         assert_eq!(app.tab().page, Page::Playlists);
+        let dev_list = app.db.create_offline_list("DevVideos")?;
         for width in [820., 1280., 1920.] {
             app.prefs.light = width == 1280.;
             apply_theme(&ctx, app.prefs.light);
@@ -2149,6 +2363,7 @@ mod tests {
                 Page::Search("Rust".into(), Filters::default()),
             ] {
                 app.current().page = page.clone();
+                app.current().offline_playlist = None;
                 app.current().data.video = matches!(page, Page::Watch(_)).then(|| Item {
                     title: "Test video".into(),
                     channel: "Test creator".into(),
@@ -2163,6 +2378,32 @@ mod tests {
                     height: 720,
                     choices: Default::default(),
                 });
+                if matches!(page, Page::Watch(_)) {
+                    app.current().data.subtitles = vec![
+                        crate::subtitles::Track {
+                            lang: "en".into(),
+                            label: "English".into(),
+                            auto: false,
+                            source: crate::subtitles::TrackSource::Url(String::new()),
+                        },
+                        crate::subtitles::Track {
+                            lang: "tr".into(),
+                            label: "Turkish (auto)".into(),
+                            auto: true,
+                            source: crate::subtitles::TrackSource::Url(String::new()),
+                        },
+                    ];
+                    app.current().subtitle_lang = Some("en".into());
+                    app.current().subtitle_cues = vec![crate::subtitles::Cue {
+                        start: 0.,
+                        end: 10.,
+                        text: "Hello Ember captions".into(),
+                    }];
+                } else {
+                    app.current().data.subtitles.clear();
+                    app.current().subtitle_lang = None;
+                    app.current().subtitle_cues.clear();
+                }
                 app.current().data.items = (0..8)
                     .map(|n| Item {
                         id: n.to_string(),
@@ -2242,11 +2483,32 @@ mod tests {
                             .show(ui, |ui| app.video(ui));
                     });
                     assert!(
+                        out.shapes.iter().any(|s| matches!(
+                            &s.shape,
+                            Shape::Text(t) if t.galley.text().contains("Hello Ember captions")
+                        )),
+                        "missing subtitle caption overlay in watch view"
+                    );
+                    assert!(
+                        out.shapes.iter().any(|s| matches!(
+                            &s.shape,
+                            Shape::Text(t) if t.galley.text().starts_with("CC")
+                        )),
+                        "missing CC selector in watch view"
+                    );
+                    assert!(
                         pip_out.shapes.iter().any(|s| matches!(
                             &s.shape,
                             Shape::Text(t) if t.galley.text().contains("720p")
                         )),
                         "missing quick quality selector in PiP"
+                    );
+                    assert!(
+                        pip_out.shapes.iter().any(|s| matches!(
+                            &s.shape,
+                            Shape::Text(t) if t.galley.text().contains("Hello Ember captions")
+                        )),
+                        "missing subtitle caption overlay in PiP"
                     );
                     app.extra.pip = false;
                     let volume = app.prefs.volume;
@@ -2274,6 +2536,12 @@ mod tests {
                             .iter()
                             .any(|(t, pos)| *t == "Sample title 0" && pos.x > 232. && pos.y < 650.)
                     )
+                }
+                if page == Page::Downloads {
+                    assert!(
+                        labels.iter().any(|(t, _)| t.contains("DevVideos")),
+                        "missing custom offline list chip on Downloads page"
+                    );
                 }
                 if page == Page::Settings {
                     assert!(!labels.iter().any(|(t, _)| *t == "Search YouTube"))
@@ -2307,6 +2575,78 @@ mod tests {
         assert!(app.tabs.last().unwrap().deferred);
         app.close(app.tabs.len() - 1);
         assert_eq!(app.extra.closed.back(), Some(&Page::History));
+        // Exercise Offline playback with a custom playlist sidebar and offline subtitles.
+        app.current().page = Page::Offline("Intro [aaaaaaaaaaa].mp4".into());
+        app.current().data.title = "Intro".into();
+        app.current().data.streams = Some(api::Streams {
+            video: String::new(),
+            audio: None,
+            quality: "local".into(),
+            height: 0,
+            choices: Default::default(),
+        });
+        app.current().data.subtitles = vec![crate::subtitles::Track {
+            lang: "tr".into(),
+            label: "Turkish".into(),
+            auto: false,
+            source: crate::subtitles::TrackSource::File(dir.join("missing.vtt")),
+        }];
+        app.current().subtitle_lang = Some("tr".into());
+        app.current().subtitle_cues = vec![crate::subtitles::Cue {
+            start: 0.,
+            end: 15.,
+            text: "Merhaba çevrimdışı".into(),
+        }];
+        app.current().offline_playlist = Some(crate::downloads::OfflinePlaylist {
+            list_id: dev_list,
+            list_name: "DevVideos".into(),
+            items: vec![
+                crate::downloads::OfflinePlaylistItem {
+                    file: "Intro [aaaaaaaaaaa].mp4".into(),
+                    title: "Intro".into(),
+                    channel: "Dev Channel".into(),
+                    duration: "5:00".into(),
+                    thumb_key: String::new(),
+                },
+                crate::downloads::OfflinePlaylistItem {
+                    file: "Part 2 [bbbbbbbbbbb].mp4".into(),
+                    title: "Part 2".into(),
+                    channel: "Dev Channel".into(),
+                    duration: "12:34".into(),
+                    thumb_key: String::new(),
+                },
+            ],
+            index: 0,
+        });
+        let offline_input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+            ..Default::default()
+        };
+        let offline_out = ctx.run_ui(offline_input, |ui| app.draw(ui));
+        assert!(
+            offline_out.shapes.iter().any(|s| matches!(
+                &s.shape,
+                Shape::Text(t) if t.galley.text() == "OFFLINE PLAYLIST"
+            )),
+            "missing offline playlist sidebar header"
+        );
+        assert!(
+            offline_out.shapes.iter().any(|s| matches!(
+                &s.shape,
+                Shape::Text(t) if t.galley.text() == "DevVideos"
+            )),
+            "missing offline playlist name"
+        );
+        assert!(
+            offline_out.shapes.iter().any(|s| matches!(
+                &s.shape,
+                Shape::Text(t) if t.galley.text().contains("Merhaba çevrimdışı")
+            )),
+            "missing offline subtitle caption"
+        );
+        app.toggle_subtitles();
+        assert_eq!(app.tab().subtitle_lang, None);
+        app.current().offline_playlist = None;
         // Exercise a real secondary click on the first result, including the
         // popup's initial sizing pass.
         app.current().page = Page::History;

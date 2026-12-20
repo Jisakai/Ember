@@ -163,6 +163,7 @@ impl App {
                         .hover_pos()
                         .is_some_and(|pt| panel.contains(pt) || (pip && top_bar.contains(pt)))
                     || i.key_pressed(Key::M)
+                    || i.key_pressed(Key::C)
             });
         let fade = if full {
             ui.ctx()
@@ -170,6 +171,40 @@ impl App {
         } else {
             1.
         };
+        if self.tab().subtitle_lang.is_some()
+            && let Some(caption) = crate::subtitles::active_text(
+                &self.tab().subtitle_cues,
+                self.seeking.unwrap_or(self.tab().pos),
+            )
+        {
+            let bottom_y = if pip {
+                video.bottom() - 10. - 42. * fade
+            } else if full {
+                video.bottom() - 18. - 58. * fade
+            } else {
+                video.bottom() - 16.
+            };
+            let font = if pip {
+                med(12.)
+            } else if full {
+                bold(20.)
+            } else {
+                med(16.)
+            };
+            let max_w = (video.width() * 0.84).max(120.);
+            let mut job = text::LayoutJob::simple(caption, font, WHITE, max_w);
+            job.halign = Align::Center;
+            let galley = ui.fonts_mut(|f| f.layout_job(job));
+            let pad = if pip { vec2(7., 4.) } else { vec2(12., 6.) };
+            let origin = pos2(
+                video.center().x - galley.rect.center().x,
+                (bottom_y - pad.y - galley.rect.max.y).max(video.top() + 8. + pad.y),
+            );
+            let box_rect = galley.rect.translate(origin.to_vec2()).expand2(pad);
+            ui.painter()
+                .rect_filled(box_rect, 6, Color32::from_black_alpha(196));
+            ui.painter().galley(origin, galley, WHITE);
+        }
         if fade <= 0. {
             if !pip {
                 ui.ctx().set_cursor_icon(CursorIcon::None);
@@ -528,6 +563,75 @@ impl App {
                             });
                             if next != chosen {
                                 self.set_quality(next)
+                            }
+                            ui.add_space(if pip { 2. } else { 8. });
+                        }
+                        if self.tab().data.streams.is_some()
+                            && (!pip || (!self.tab().data.subtitles.is_empty() && w >= 355.))
+                        {
+                            let tracks = self.tab().data.subtitles.clone();
+                            let active_lang = self.tab().subtitle_lang.clone();
+                            let loading_sub = self.tab().subtitle_loading;
+                            let mut next_lang = active_lang.clone();
+                            let cc_label = match active_lang.as_deref() {
+                                Some(code) if !pip && w > 570. => {
+                                    format!("CC · {}", code.to_uppercase())
+                                }
+                                _ => "CC".into(),
+                            };
+                            let cc_color = if active_lang.is_some() {
+                                ACCENT
+                            } else if tracks.is_empty() {
+                                MUTED
+                            } else {
+                                WHITE
+                            };
+                            ui.menu_button(
+                                txt(&cc_label, if pip { 12. } else { 13. }, cc_color),
+                                |ui| {
+                                    ui.set_min_width(if pip { 130. } else { 170. });
+                                    ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                                        cap(ui, "SUBTITLES");
+                                        if ui
+                                            .selectable_value(&mut next_lang, None, "Off")
+                                            .clicked()
+                                        {
+                                            ui.close();
+                                        }
+                                        if !tracks.is_empty() {
+                                            ui.separator();
+                                            for tr in &tracks {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut next_lang,
+                                                        Some(tr.lang.clone()),
+                                                        &tr.label,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    ui.close();
+                                                }
+                                            }
+                                        } else {
+                                            let colors = Palette::for_ui(ui);
+                                            ui.separator();
+                                            ui.label(txt("No EN/TR captions", 12.5, colors.muted));
+                                        }
+                                        if loading_sub {
+                                            let colors = Palette::for_ui(ui);
+                                            ui.add_space(4.);
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.label(txt("Loading…", 12., colors.muted));
+                                            });
+                                        }
+                                    });
+                                },
+                            )
+                            .response
+                            .on_hover_text("Subtitles (English / Turkish)   C");
+                            if next_lang != active_lang {
+                                self.set_subtitle(next_lang);
                             }
                             ui.add_space(if pip { 2. } else { 8. });
                         }

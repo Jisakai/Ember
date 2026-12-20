@@ -175,6 +175,9 @@ impl App {
             if ui.input(|i| i.key_pressed(Key::M)) {
                 self.mute();
             }
+            if ui.input(|i| i.key_pressed(Key::C)) {
+                self.toggle_subtitles();
+            }
             if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
                 self.skip_by(-5.);
             }
