@@ -50,13 +50,17 @@ struct Job {
     item: Item,
     cap: u32,
     audio_lang: String,
+    attempt: u8,
+    reason: String,
 }
 
 struct Active {
     job: Job,
     child: Child,
     events: Receiver<String>,
+    errors: Receiver<String>,
     status: String,
+    last_error: String,
     cancelled: bool,
 }
 
@@ -280,6 +284,20 @@ fn save_thumbnail_for_id(meta_dir: &Path, id: &str, preferred_url: &str) -> Stri
     String::new()
 }
 
+fn clean_ytdlp_error(line: &str) -> Option<String> {
+    let s = line.trim();
+    let rest = s.strip_prefix("ERROR:")?.trim();
+    let stripped = if let Some(after_tag) = rest.strip_prefix('[')
+        && let Some((_, body)) = after_tag.split_once(": ")
+    {
+        body.trim()
+    } else {
+        rest
+    };
+    let clean = stripped.trim();
+    (!clean.is_empty()).then(|| clean.to_owned())
+}
+
 fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Active> {
     let id = &job.item.id;
     anyhow::ensure!(
@@ -291,16 +309,17 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
     );
     fs::create_dir_all(dir)?;
     let cap = job.cap;
-    let audio = crate::api::ytdlp_audio_selector(&job.audio_lang, true);
+    let audio_m4a = crate::api::ytdlp_audio_selector(&job.audio_lang, true);
+    let audio_any = crate::api::ytdlp_audio_selector(&job.audio_lang, false);
     let format = format!(
-        "bv[height<={cap}][ext=mp4][vcodec^=avc1]+({audio})/bv[height<={cap}][ext=mp4]+({audio})/b[height<={cap}][ext=mp4]"
+        "bv[height<={cap}][ext=mp4][vcodec^=avc1]+({audio_m4a})/bv[height<={cap}][ext=mp4]+({audio_m4a})/bv[height<={cap}]+({audio_any})/b[height<={cap}][ext=mp4]/b[height<={cap}]/b"
     );
-    let mut child = Command::new(bin.join("resolver/yt-dlp.exe"))
-        .current_dir(bin)
+    let mut cmd = Command::new(bin.join("resolver/yt-dlp.exe"));
+    cmd.current_dir(bin)
         .creation_flags(0x08000000)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .args([
             "--ignore-config",
             "--no-plugin-dirs",
@@ -319,19 +338,31 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
         .args([
             "--js-runtimes",
             "node",
-            "--extractor-args",
-            "youtube:skip=hls,dash",
             "--socket-timeout",
-            "12",
+            "15",
             "--retries",
-            "2",
+            "5",
+            "--fragment-retries",
+            "5",
+            "--retry-sleep",
+            "http:2",
+            "--retry-sleep",
+            "fragment:2",
             "--match-filter",
-            "!is_live & !was_live",
+            "!is_live",
             "--windows-filenames",
             "--merge-output-format",
             "mp4",
-            "-P",
-        ])
+        ]);
+    if job.attempt > 0 {
+        // Fallback pass: switch player clients if default web/SABR returns 403 or missing formats.
+        cmd.args([
+            "--extractor-args",
+            "youtube:player_client=android_vr,web_safari,tv",
+        ]);
+    }
+    let mut child = cmd
+        .arg("-P")
         .arg(dir)
         .arg("-P")
         .arg(format!("temp:{}", dir.join(".partial").display()))
@@ -344,14 +375,20 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
         ])
         .spawn()?;
     let out = child.stdout.take().unwrap();
+    let err = child.stderr.take().unwrap();
     let (tx, events) = channel();
-    let ctx = ctx.clone();
+    let (err_tx, errors) = channel();
+    let ctx_out = ctx.clone();
     std::thread::spawn(move || {
         let mut track = "Video";
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             let s = line.trim();
             if s.starts_with("[download] Destination:") {
-                track = if s.ends_with(".m4a") {
+                track = if s.ends_with(".m4a")
+                    || s.ends_with(".opus")
+                    || s.ends_with(".aac")
+                    || s.ends_with(".ogg")
+                {
                     "Audio"
                 } else {
                     "Video"
@@ -359,7 +396,7 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
             }
             let msg = if let Some(p) = s.strip_suffix('%').and_then(|p| p.parse::<f32>().ok()) {
                 format!("{track}  {p:.1}%")
-            } else if s.starts_with("[Merger]") {
+            } else if s.starts_with("[Merger]") || s.starts_with("[Fixup") {
                 "Combining audio and video…".into()
             } else {
                 continue;
@@ -367,15 +404,31 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
             if tx.send(msg).is_err() {
                 break;
             }
-            ctx.request_repaint_after(Duration::from_millis(150));
+            ctx_out.request_repaint_after(Duration::from_millis(150));
         }
-        ctx.request_repaint();
+        ctx_out.request_repaint();
     });
+    let ctx_err = ctx.clone();
+    std::thread::spawn(move || {
+        for line in BufReader::new(err).lines().map_while(Result::ok) {
+            if let Some(msg) = clean_ytdlp_error(&line) {
+                let _ = err_tx.send(msg);
+                ctx_err.request_repaint();
+            }
+        }
+    });
+    let status = if job.attempt > 0 {
+        "Retrying with alternate client…".into()
+    } else {
+        "Preparing…".into()
+    };
     Ok(Active {
         job: job.clone(),
         child,
         events,
-        status: "Preparing…".into(),
+        errors,
+        status,
+        last_error: String::new(),
         cancelled: false,
     })
 }
@@ -490,6 +543,8 @@ impl Downloads {
             item: item.clone(),
             cap,
             audio_lang: audio_lang.to_owned(),
+            attempt: 0,
+            reason: String::new(),
         });
         "Added to Downloads"
     }
@@ -511,12 +566,18 @@ impl Downloads {
             if let Some(s) = a.events.try_iter().last() {
                 a.status = s;
             }
+            if let Some(e) = a.errors.try_iter().last() {
+                a.last_error = e;
+            }
             let ok = match a.child.try_wait() {
                 Ok(None) => return toast,
                 Ok(Some(s)) => s.success(),
                 Err(_) => false,
             };
-            let a = self.active.take().unwrap();
+            let mut a = self.active.take().unwrap();
+            if let Some(e) = a.errors.try_iter().last() {
+                a.last_error = e;
+            }
             self.refresh();
             if a.cancelled {
                 return Some("Download cancelled".into());
@@ -534,10 +595,24 @@ impl Downloads {
                 self.spawn_assets_fetch(ctx, a.job.item.clone(), file_name, false);
                 return Some("Saved to Downloads".into());
             }
-            self.failed.push(a.job.clone());
-            return Some("Download failed · Open Downloads to retry".into());
+            let err_lower = a.last_error.to_ascii_lowercase();
+            let unrecoverable = err_lower.contains("sign in")
+                || err_lower.contains("private video")
+                || err_lower.contains("video unavailable")
+                || err_lower.contains("members-only");
+            if a.job.attempt == 0 && !unrecoverable {
+                let mut retry = a.job.clone();
+                retry.attempt = 1;
+                self.queue.push_front(retry);
+                ctx.request_repaint();
+                return toast;
+            }
+            let mut failed_job = a.job.clone();
+            failed_job.reason = a.last_error.clone();
+            self.failed.push(failed_job);
+            return Some("Download failed · Open Downloads for details".into());
         }
-        if let Some(j) = self.queue.pop_front() {
+        if let Some(mut j) = self.queue.pop_front() {
             ctx.request_repaint();
             let start = || -> anyhow::Result<Active> {
                 let dir = folder()?;
@@ -550,6 +625,7 @@ impl Downloads {
                 }
                 Err(e) => {
                     self.error = Some(e.to_string());
+                    j.reason = e.to_string();
                     self.failed.push(j);
                     return Some("Could not start download".into());
                 }
@@ -686,13 +762,22 @@ impl Downloads {
         self.failed.retain(|j| {
             ui.horizontal(|ui| {
                 if ui.button("Retry").clicked() {
-                    self.queue.push_back(j.clone());
+                    let mut retry = j.clone();
+                    retry.attempt = 0;
+                    retry.reason.clear();
+                    self.queue.push_back(retry);
                     ui.ctx().request_repaint();
                     return false;
                 }
                 let keep = !ui.button("Dismiss").clicked();
-                ui.label("Failed");
+                ui.colored_label(Color32::LIGHT_RED, "Failed");
                 ui.add(Label::new(&j.item.title).truncate());
+                if !j.reason.is_empty() {
+                    ui.add(
+                        Label::new(txt(&format!("·  {}", j.reason), 12.5, colors.muted)).truncate(),
+                    )
+                    .on_hover_text(&j.reason);
+                }
                 keep
             })
             .inner
@@ -1390,6 +1475,19 @@ mod tests {
         let dir = folder()?;
         assert_eq!(dir.file_name().and_then(|n| n.to_str()), Some("Downloads"));
         Ok(())
+    }
+
+    #[test]
+    fn cleans_ytdlp_stderr_error_lines() {
+        assert_eq!(
+            clean_ytdlp_error("ERROR: [youtube] -sGBeJfB8MU: HTTP Error 403: Forbidden").as_deref(),
+            Some("HTTP Error 403: Forbidden")
+        );
+        assert_eq!(
+            clean_ytdlp_error("ERROR: Requested format is not available.").as_deref(),
+            Some("Requested format is not available.")
+        );
+        assert_eq!(clean_ytdlp_error("WARNING: something"), None);
     }
 
     #[test]

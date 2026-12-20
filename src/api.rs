@@ -762,10 +762,10 @@ pub fn ytdlp_audio_selector(audio_lang: &str, m4a_only: bool) -> String {
     if m4a_only {
         if valid_lang {
             format!(
-                "ba[ext=m4a][language^={audio_lang}]/ba[ext=m4a][format_note*=original]/ba[ext=m4a][format_note!*='dubbed']/ba[ext=m4a]"
+                "ba[ext=m4a][language^={audio_lang}]/ba[ext=m4a][format_note*=original]/ba[ext=m4a][format_note!*?=dubbed]/ba[ext=m4a]"
             )
         } else {
-            "ba[ext=m4a][format_note*=original]/ba[ext=m4a][format_note!*='dubbed']/ba[ext=m4a]"
+            "ba[ext=m4a][format_note*=original]/ba[ext=m4a][format_note!*?=dubbed]/ba[ext=m4a]"
                 .into()
         }
     } else if valid_lang {
@@ -773,7 +773,7 @@ pub fn ytdlp_audio_selector(audio_lang: &str, m4a_only: bool) -> String {
             "ba[acodec^=mp4a][language^={audio_lang}]/ba[language^={audio_lang}]/ba[acodec^=mp4a][format_note*=original]/ba[format_note*=original]/ba[acodec^=mp4a]/ba"
         )
     } else {
-        "ba[acodec^=mp4a][format_note*=original]/ba[format_note*=original]/ba[acodec^=mp4a][format_note!*='dubbed']/ba[format_note!*='dubbed']/ba[acodec^=mp4a]/ba".into()
+        "ba[acodec^=mp4a][format_note*=original]/ba[format_note*=original]/ba[acodec^=mp4a][format_note!*?=dubbed]/ba[format_note!*?=dubbed]/ba[acodec^=mp4a]/ba".into()
     }
 }
 fn ytdlp_url_ok(url: &str) -> bool {
