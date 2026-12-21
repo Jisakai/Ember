@@ -145,6 +145,7 @@ pub struct App {
     pub wallpaper: Option<TextureHandle>,
     pub wallpaper_rx: Option<Receiver<ColorImage>>,
     pub waiting_for_frame: bool,
+    keep_awake: bool,
     pub full: bool,
     pub last_volume: f32,
     pub seeking: Option<f64>,
@@ -193,6 +194,7 @@ impl App {
             wallpaper: None,
             wallpaper_rx: None,
             waiting_for_frame: false,
+            keep_awake: false,
             full: false,
             last_volume: 0.65,
             seeking: None,
@@ -874,7 +876,15 @@ impl App {
         });
     }
 
+    fn sync_keep_awake(&mut self) {
+        let want_awake = self.player.is_some() && !self.tab().paused;
+        if want_awake != self.keep_awake {
+            self.keep_awake = want_awake;
+            set_keep_awake(want_awake);
+        }
+    }
     pub fn drain(&mut self) {
+        self.sync_keep_awake();
         if let Some(rx) = &self.wallpaper_rx {
             match rx.try_recv() {
                 Ok(im) => {
@@ -1264,6 +1274,7 @@ impl App {
                 self.record()
             }
         }
+        self.sync_keep_awake();
     }
     pub fn texture_bytes(&self) -> usize {
         self.textures
@@ -1320,6 +1331,10 @@ pub(crate) fn thumb_for(
 }
 impl Drop for App {
     fn drop(&mut self) {
+        if self.keep_awake {
+            self.keep_awake = false;
+            set_keep_awake(false);
+        }
         self.record();
         self.prefs.session.clear();
         if self.prefs.restore {
@@ -1336,6 +1351,29 @@ impl Drop for App {
         let _ = self.db.save(&self.prefs);
     }
 }
+
+#[cfg(all(windows, not(test)))]
+fn set_keep_awake(awake: bool) {
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+    let flags = if awake {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    // SAFETY: SetThreadExecutionState is a standard Win32 per-thread power hint.
+    unsafe {
+        SetThreadExecutionState(flags);
+    }
+}
+
+#[cfg(not(all(windows, not(test))))]
+fn set_keep_awake(_awake: bool) {}
 
 #[cfg(test)]
 mod tests {
