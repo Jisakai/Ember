@@ -1312,8 +1312,9 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
             self.create_list(ui, None);
             ui.add_space(14.);
             for (n, s) in self.tab().lists.clone() {
-                if row(ui, "save", &s, false) {
-                    self.open(Page::List(n, s), false)
+                let (clicked, middle) = row(ui, "save", &s, false);
+                if clicked || middle {
+                    self.open(Page::List(n, s), middle)
                 }
             }
             return;
