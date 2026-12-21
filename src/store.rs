@@ -29,6 +29,8 @@ pub struct Settings {
     pub reduced: bool,
     pub light: bool,
     pub solid: bool,
+    pub backdrop: String,
+    pub sidebar_new_tab: bool,
     pub remember: bool,
     pub fallback: bool,
     pub prepare_recent: bool,
@@ -62,6 +64,8 @@ impl Default for Settings {
             reduced: false,
             light: false,
             solid: false,
+            backdrop: String::new(),
+            sidebar_new_tab: true,
             remember: true,
             fallback: true,
             prepare_recent: true,
@@ -77,6 +81,19 @@ impl Default for Settings {
 }
 pub const TOPIC_LIMIT: usize = 10;
 impl Settings {
+    pub fn backdrop_mode(&self) -> &str {
+        match self.backdrop.as_str() {
+            "wallpaper" => "wallpaper",
+            "solid" => "solid",
+            "acrylic" => "acrylic",
+            _ if self.solid => "solid",
+            _ => "acrylic",
+        }
+    }
+    pub fn set_backdrop_mode(&mut self, mode: &str) {
+        self.backdrop = mode.to_owned();
+        self.solid = mode == "solid";
+    }
     // Keep the unfinished phrase editable when a comma-separated list is pasted.
     pub fn commit_keywords(&mut self, draft: &mut String, submit: bool) {
         let end = if submit {

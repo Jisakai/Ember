@@ -32,7 +32,7 @@ fn brand(ui: &mut Ui) {
             .extra_letter_spacing(-0.6),
     );
 }
-fn row(ui: &mut Ui, name: &str, label: &str, selected: bool) -> bool {
+fn row(ui: &mut Ui, name: &str, label: &str, selected: bool) -> (bool, bool) {
     let colors = Palette::for_ui(ui);
     let (r, res) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::click());
     let p = ui.painter();
@@ -70,7 +70,8 @@ fn row(ui: &mut Ui, name: &str, label: &str, selected: bool) -> bool {
         med(15.),
         if selected { colors.white } else { colors.body },
     );
-    res.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    let res = res.on_hover_cursor(CursorIcon::PointingHand);
+    (res.clicked(), res.middle_clicked())
 }
 impl App {
     fn shortcuts(&mut self) {
@@ -221,16 +222,16 @@ impl App {
                         }
                         let selected = std::mem::discriminant(&page) == std::mem::discriminant(&p)
                             || p == Page::Playlists && matches!(page, Page::List(..));
-                        if row(ui, name, p.label(), selected) {
-                            if matches!(p, Page::Search(..)) {
-                                self.focus = true
-                            }
-                            self.open(p, false)
+                        let (clicked, middle) = row(ui, name, p.label(), selected);
+                        if clicked || middle {
+                            self.open_sidebar(p, middle);
                         }
                     }
                     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                        if row(ui, "settings", "Settings", page == Page::Settings) {
-                            self.open(Page::Settings, false)
+                        let (clicked, middle) =
+                            row(ui, "settings", "Settings", page == Page::Settings);
+                        if clicked || middle {
+                            self.open_sidebar(Page::Settings, middle);
                         }
                     });
                 });
@@ -802,7 +803,9 @@ impl App {
         ) {
             self.suggestions(ui);
         }
-        if show("appearance theme light dark acrylic motion solid background compact") {
+        if show(
+            "appearance theme light dark acrylic wallpaper gradient blur motion solid background compact sidebar tab navigation",
+        ) {
             card(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 cap(ui, "APPEARANCE");
@@ -812,20 +815,51 @@ impl App {
                     ui.selectable_value(&mut self.prefs.light, false, "Dark");
                     ui.selectable_value(&mut self.prefs.light, true, "Light");
                 });
-                ui.checkbox(&mut self.prefs.solid, "Use a solid background");
-                ui.checkbox(&mut self.prefs.reduced, "Reduce motion");
-                ui.checkbox(&mut self.prefs.compact, "Compact video grid");
-                if !self.prefs.solid {
-                    ui.label(txt(
-                        match self.backdrop {
-                            Backdrop::Acrylic => "Windows acrylic",
+                ui.add_space(4.);
+                let mut mode = self.prefs.backdrop_mode().to_owned();
+                let mut refresh_wp = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Background");
+                    ui.selectable_value(&mut mode, "wallpaper".into(), "Wallpaper (always on)");
+                    ui.selectable_value(&mut mode, "acrylic".into(), "Window behind (Acrylic)");
+                    ui.selectable_value(&mut mode, "solid".into(), "Solid");
+                    if mode == "wallpaper" && ui.button("Refresh wallpaper").clicked() {
+                        refresh_wp = true;
+                    }
+                });
+                if mode != self.prefs.backdrop_mode() {
+                    self.prefs.set_backdrop_mode(&mode);
+                    if mode == "wallpaper" {
+                        refresh_wp = true;
+                    }
+                }
+                if refresh_wp {
+                    self.refresh_wallpaper();
+                }
+                ui.label(txt(
+                    match self.prefs.backdrop_mode() {
+                        "wallpaper" => {
+                            "Blurs your desktop wallpaper into a permanent glass backdrop that stays visible even when you Alt+Tab."
+                        }
+                        "solid" => "Uses a clean solid color with no transparency.",
+                        _ => match self.backdrop {
+                            Backdrop::Acrylic => {
+                                "Windows acrylic blurs the apps behind Ember while focused."
+                            }
                             Backdrop::Mica => "Windows Mica",
                             Backdrop::Solid => "Blur is unavailable on this display.",
                         },
-                        13.,
-                        colors.muted,
-                    ));
-                }
+                    },
+                    13.,
+                    colors.muted,
+                ));
+                ui.add_space(4.);
+                ui.checkbox(&mut self.prefs.reduced, "Reduce motion");
+                ui.checkbox(&mut self.prefs.compact, "Compact video grid");
+                ui.checkbox(
+                    &mut self.prefs.sidebar_new_tab,
+                    "Open sidebar pages in a new tab while watching a video",
+                );
             });
         }
         if show(
@@ -1902,7 +1936,7 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
 }
 impl eframe::App for App {
     fn clear_color(&self, _: &Visuals) -> [f32; 4] {
-        if self.prefs.solid || self.backdrop == Backdrop::Solid {
+        if self.prefs.backdrop_mode() != "acrylic" || self.backdrop == Backdrop::Solid {
             if self.prefs.light {
                 return Rgba::from(Color32::from_rgb(199, 205, 213)).to_array();
             }
@@ -1931,6 +1965,25 @@ impl App {
         }
         self.shortcuts();
         if !self.full {
+            if self.prefs.backdrop_mode() == "wallpaper" {
+                if self.wallpaper.is_none() && self.wallpaper_rx.is_none() {
+                    self.refresh_wallpaper();
+                }
+                if let Some(tex) = &self.wallpaper {
+                    let screen = ui.ctx().content_rect();
+                    let ratio = (screen.width() / screen.height().max(1.)) / tex.aspect_ratio();
+                    let uv = Rect::from_center_size(
+                        pos2(0.5, 0.5),
+                        vec2(ratio.min(1.), (1. / ratio).min(1.)),
+                    );
+                    ui.ctx().layer_painter(LayerId::background()).image(
+                        tex.id(),
+                        screen,
+                        uv,
+                        Color32::WHITE,
+                    );
+                }
+            }
             self.ctx.input(|i| {
                 let v = i.viewport();
                 if let Some(max) = v.maximized {
@@ -2085,6 +2138,9 @@ impl App {
         }
         if prev.light != self.prefs.light {
             apply_theme(&self.ctx, self.prefs.light);
+            if self.prefs.backdrop_mode() == "wallpaper" {
+                self.refresh_wallpaper();
+            }
         }
         if prev != self.prefs {
             self.save_after = Some(Instant::now() + Duration::from_millis(350));
@@ -2648,6 +2704,37 @@ mod tests {
         );
         app.toggle_subtitles();
         assert_eq!(app.tab().subtitle_lang, None);
+        // Verify sidebar navigation opens Settings in a new tab while watching a video,
+        // without vanishing the video tab, and reuses that Settings tab on repeat clicks.
+        let tabs_before = app.tabs.len();
+        app.open_sidebar(Page::Settings, false);
+        assert_eq!(app.tabs.len(), tabs_before + 1);
+        assert_eq!(app.tab().page, Page::Settings);
+        assert!(matches!(app.tabs[0].page, Page::Offline(_)));
+        app.switch(0);
+        app.open_sidebar(Page::Settings, false);
+        assert_eq!(app.tabs.len(), tabs_before + 1);
+        assert_eq!(app.tab().page, Page::Settings);
+        app.close(app.active);
+        // Verify always-on wallpaper backdrop mode renders cleanly without panicking.
+        app.prefs.set_backdrop_mode("wallpaper");
+        app.wallpaper = Some(ctx.load_texture(
+            "test-wallpaper",
+            crate::load_wallpaper_gradient(false),
+            TextureOptions::LINEAR,
+        ));
+        let wp_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        assert!(
+            !ctx.tessellate(wp_out.shapes, wp_out.pixels_per_point)
+                .is_empty()
+        );
+        app.prefs.set_backdrop_mode("acrylic");
         app.current().offline_playlist = None;
         app.current().data.streams = None;
         app.current().data.subtitles.clear();

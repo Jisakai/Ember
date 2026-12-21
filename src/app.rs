@@ -142,6 +142,8 @@ pub struct App {
     pub(crate) textures: VecDeque<(u64, String, Option<TextureHandle>)>,
     pub player: Option<Player>,
     pub frame: Option<TextureHandle>,
+    pub wallpaper: Option<TextureHandle>,
+    pub wallpaper_rx: Option<Receiver<ColorImage>>,
     pub waiting_for_frame: bool,
     pub full: bool,
     pub last_volume: f32,
@@ -188,6 +190,8 @@ impl App {
             textures: Default::default(),
             player: None,
             frame: None,
+            wallpaper: None,
+            wallpaper_rx: None,
             waiting_for_frame: false,
             full: false,
             last_volume: 0.65,
@@ -211,6 +215,9 @@ impl App {
             url_text: String::new(),
         };
         a.load(page);
+        if a.prefs.backdrop_mode() == "wallpaper" {
+            a.refresh_wallpaper();
+        }
         a
     }
     pub fn tab(&self) -> &Tab {
@@ -541,6 +548,41 @@ impl App {
         self.url_text = self.tab().page.url();
         self.refresh_local()
     }
+    pub fn refresh_wallpaper(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        self.wallpaper_rx = Some(rx);
+        let light = self.prefs.light;
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let im = crate::load_wallpaper_gradient(light);
+            let _ = tx.send(im);
+            ctx.request_repaint();
+        });
+    }
+    pub fn open_sidebar(&mut self, p: Page, force_new: bool) {
+        if matches!(p, Page::Search(..)) {
+            self.focus = true;
+        }
+        if force_new {
+            self.open(p, true);
+            return;
+        }
+        if self.prefs.sidebar_new_tab
+            && matches!(self.tab().page, Page::Watch(_) | Page::Offline(_))
+        {
+            if let Some(idx) = self
+                .tabs
+                .iter()
+                .position(|t| std::mem::discriminant(&t.page) == std::mem::discriminant(&p))
+            {
+                self.switch(idx);
+            } else {
+                self.open(p, true);
+            }
+        } else {
+            self.open(p, false);
+        }
+    }
     pub fn open(&mut self, p: Page, new: bool) {
         if new {
             self.tabs.push(Tab::default());
@@ -833,6 +875,22 @@ impl App {
     }
 
     pub fn drain(&mut self) {
+        if let Some(rx) = &self.wallpaper_rx {
+            match rx.try_recv() {
+                Ok(im) => {
+                    self.wallpaper = Some(self.ctx.load_texture(
+                        "wallpaper-backdrop",
+                        im,
+                        TextureOptions::LINEAR,
+                    ));
+                    self.wallpaper_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.wallpaper_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(msg) = self.downloads.tick(&self.ctx, &self.db) {
             self.notify(msg);
         }

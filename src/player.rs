@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct State {
@@ -173,13 +173,12 @@ fn prefetch(
     kind: Type,
     resolved: bool,
 ) -> Packets {
-    // Give a rejected direct stream time to recover while buffered packets play.
-    // Bound both packet count and compressed bytes, including high-bitrate video.
+    // Give streams ample compressed headroom so HTTP range round-trips and
+    // brief internet hiccups don't stall playback for several seconds.
     let (count, budget) = match (kind, resolved) {
-        (Type::Video, false) => (840, 6 * 1024 * 1024),
-        (Type::Video, true) => (120, 3 * 1024 * 1024),
-        (_, false) => (720, 512 * 1024),
-        _ => (128, 256 * 1024),
+        (Type::Video, false) => (1200, 12 * 1024 * 1024),
+        (Type::Video, true) => (900, 10 * 1024 * 1024),
+        _ => (900, 1024 * 1024),
     };
     let (tx, rx) = std::sync::mpsc::sync_channel(count);
     let bytes = Arc::new(AtomicUsize::new(0));
@@ -212,6 +211,73 @@ fn prefetch(
     });
     Packets { rx, bytes }
 }
+struct AudioOut {
+    _stream: cpal::Stream,
+    device_name: String,
+    rate: u32,
+}
+fn default_audio_name() -> Option<String> {
+    cpal::default_host()
+        .default_output_device()
+        .and_then(|d| d.name().ok())
+}
+fn open_audio_output(sh: &Arc<Shared>, device_failed: &Arc<AtomicBool>) -> Result<AudioOut> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .context("no audio output")?;
+    let device_name = device.name().unwrap_or_default();
+    let default = device.default_output_config()?;
+    let config = cpal::StreamConfig {
+        channels: 2,
+        sample_rate: default.sample_rate(),
+        buffer_size: cpal::BufferSize::Default,
+    };
+    let rate = config.sample_rate.0.max(8000);
+    let shared = sh.clone();
+    let failed = device_failed.clone();
+    let stream = device.build_output_stream(
+        &config,
+        move |data: &mut [f32], _| {
+            data.fill(0.);
+            if shared.stop.load(Relaxed) {
+                return;
+            }
+            let Ok(mut st) = shared.state.try_lock() else {
+                return;
+            };
+            // Don't run away from a stalled video connection. Resume once
+            // the decoder has seen more timestamps, including sparse frames.
+            if st.paused || !st.ready || st.clock > st.video_horizon + 0.15 {
+                return;
+            }
+            for pair in data.as_chunks_mut::<2>().0 {
+                let Some(&(l, r)) = st.samples.front() else {
+                    break;
+                };
+                let (a, b) = st.samples.get(1).copied().unwrap_or((l, r));
+                pair[0] = (l + (a - l) * st.phase as f32) * st.volume;
+                pair[1] = (r + (b - r) * st.phase as f32) * st.volume;
+                let speed = st.speed;
+                st.phase += speed;
+                while st.phase >= 1. {
+                    st.samples.pop_front();
+                    st.phase -= 1.;
+                }
+                st.clock += speed / rate as f64;
+            }
+            drop(st);
+            shared.clock_tick.notify_one();
+        },
+        move |_| failed.store(true, Relaxed),
+        None,
+    )?;
+    stream.play()?;
+    Ok(AudioOut {
+        _stream: stream,
+        device_name,
+        rate,
+    })
+}
 fn decode(
     sh: &Arc<Shared>,
     url: &str,
@@ -224,11 +290,12 @@ fn decode(
     let weak = Arc::downgrade(sh);
     let make_opts = || {
         let mut opts = ff::Dictionary::new();
-        // Media servers can reject open-ended byte ranges. Keep requests bounded.
+        // Media servers can reject open-ended byte ranges. Keep requests bounded
+        // and allow automatic reconnect on brief network drops.
         opts.set(
             "request_size",
-            if resolved && kind == Type::Video {
-                "2097152"
+            if kind == Type::Video {
+                "1048576"
             } else {
                 "262144"
             },
@@ -241,6 +308,9 @@ fn decode(
             opts.set("format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2");
         } else {
             opts.set("protocol_whitelist", "https,tls,tcp,crypto");
+            opts.set("reconnect", "1");
+            opts.set("reconnect_streamed", "1");
+            opts.set("reconnect_delay_max", "2");
         }
         opts
     };
@@ -302,75 +372,81 @@ fn decode(
     let packets = prefetch(input, index, sh, kind, resolved);
     if kind == Type::Audio {
         let mut dec = decoder.audio()?;
-        let device = cpal::default_host()
-            .default_output_device()
-            .context("no audio output")?;
-        let default = device.default_output_config()?;
-        let config = cpal::StreamConfig {
-            channels: 2,
-            sample_rate: default.sample_rate(),
-            buffer_size: cpal::BufferSize::Default,
-        };
-        let rate = config.sample_rate.0;
-        let shared = sh.clone();
-        let errors = sh.clone();
-        let output = device.build_output_stream(
-            &config,
-            move |data: &mut [f32], _| {
-                data.fill(0.);
-                if shared.stop.load(Relaxed) {
-                    return;
-                }
-                let Ok(mut st) = shared.state.try_lock() else {
-                    return;
-                };
-                // Don't run away from a stalled video connection. Resume once
-                // the decoder has seen more timestamps, including sparse frames.
-                if st.paused || !st.ready || st.clock > st.video_horizon + 0.15 {
-                    return;
-                }
-                for pair in data.as_chunks_mut::<2>().0 {
-                    let Some(&(l, r)) = st.samples.front() else {
-                        break;
-                    };
-                    let (a, b) = st.samples.get(1).copied().unwrap_or((l, r));
-                    pair[0] = (l + (a - l) * st.phase as f32) * st.volume;
-                    pair[1] = (r + (b - r) * st.phase as f32) * st.volume;
-                    let speed = st.speed;
-                    st.phase += speed;
-                    while st.phase >= 1. {
-                        st.samples.pop_front();
-                        st.phase -= 1.;
-                    }
-                    st.clock += speed / rate as f64;
-                }
-                drop(st);
-                shared.clock_tick.notify_one();
-            },
-            move |e| errors.fail(e.to_string()),
-            None,
-        )?;
-        output.play()?;
+        let dec_format = dec.format();
+        let dec_rate = dec.rate();
         let layout = if dec.channel_layout().is_empty() {
             ff::ChannelLayout::default(dec.channels() as i32)
         } else {
             dec.channel_layout()
         };
         let sample = ff::format::Sample::F32(ff::format::sample::Type::Packed);
+        let device_failed = Arc::new(AtomicBool::new(false));
+        let mut audio_out = Some(open_audio_output(sh, &device_failed)?);
+        let mut rate = audio_out.as_ref().unwrap().rate;
         let mut resample = software::resampling::Context::get(
-            dec.format(),
+            dec_format,
             layout,
-            dec.rate(),
+            dec_rate,
             sample,
             ff::ChannelLayout::STEREO,
             rate,
         )?;
+        let mut last_device_check = Instant::now();
+        let check_device = |audio_out: &mut Option<AudioOut>,
+                            rate: &mut u32,
+                            resample: &mut software::resampling::Context,
+                            last_check: &mut Instant| {
+            let failed = device_failed.load(Relaxed);
+            if !failed && last_check.elapsed() < Duration::from_millis(650) {
+                return;
+            }
+            *last_check = Instant::now();
+            let want = default_audio_name();
+            let cur = audio_out.as_ref().map(|o| o.device_name.as_str());
+            if !failed && want.as_deref() == cur {
+                return;
+            }
+            // Drop the previous WASAPI stream before opening the new default device
+            // (e.g. Bluetooth earbuds connecting or disconnecting mid-playback).
+            *audio_out = None;
+            device_failed.store(false, Relaxed);
+            match open_audio_output(sh, &device_failed) {
+                Ok(new_out) => {
+                    if new_out.rate != *rate {
+                        if let Ok(new_resample) = software::resampling::Context::get(
+                            dec_format,
+                            layout,
+                            dec_rate,
+                            sample,
+                            ff::ChannelLayout::STEREO,
+                            new_out.rate,
+                        ) {
+                            *rate = new_out.rate;
+                            *resample = new_resample;
+                            let mut st = sh.state.lock().unwrap();
+                            st.samples.clear();
+                            st.phase = 0.;
+                        }
+                    }
+                    *audio_out = Some(new_out);
+                }
+                Err(_) => {
+                    device_failed.store(true, Relaxed);
+                }
+            }
+        };
         let mut frame = frame::Audio::empty();
         let mut first = true;
         loop {
             if sh.stop.load(Relaxed) {
                 return Ok(());
             }
+            check_device(
+                &mut audio_out,
+                &mut rate,
+                &mut resample,
+                &mut last_device_check,
+            );
             let packet = packets.next()?;
             if let Some(p) = &packet {
                 dec.send_packet(p).context("reading stream: audio packet")?
@@ -378,14 +454,18 @@ fn decode(
                 dec.send_eof()?
             }
             while dec.receive_frame(&mut frame).is_ok() {
-                let pts = frame
-                    .timestamp()
-                    .map(|t| t as f64 * tb - origin)
-                    .unwrap_or(start);
+                check_device(
+                    &mut audio_out,
+                    &mut rate,
+                    &mut resample,
+                    &mut last_device_check,
+                );
+                let raw_pts = frame.timestamp().map(|t| t as f64 * tb - origin);
+                let pts = raw_pts.unwrap_or(start);
                 if frame.channel_layout().is_empty() {
                     frame.set_channel_layout(layout)
                 }
-                let count = (frame.samples() * rate as usize / dec.rate() as usize) + 256;
+                let count = (frame.samples() * rate as usize / dec_rate as usize) + 256;
                 let mut converted = frame::Audio::new(sample, count, ff::ChannelLayout::STEREO);
                 resample.run(&frame, &mut converted)?;
                 let skip = ((start - pts).max(0.) * rate as f64).round() as usize;
@@ -393,16 +473,37 @@ fn decode(
                     continue;
                 }
                 let samples = &converted.plane::<(f32, f32)>(0)[skip..];
+                let samples_rate = rate;
+                let frame_start_pts = raw_pts.map(|p| p + skip as f64 / samples_rate as f64);
                 loop {
                     if sh.stop.load(Relaxed) {
                         return Ok(());
                     }
+                    check_device(
+                        &mut audio_out,
+                        &mut rate,
+                        &mut resample,
+                        &mut last_device_check,
+                    );
+                    if rate != samples_rate {
+                        break;
+                    }
                     {
                         let mut st = sh.state.lock().unwrap();
-                        if st.samples.len() < rate as usize / 5 {
+                        if st.samples.len() < rate as usize / 2 {
                             if first {
                                 st.clock = pts.max(start);
                                 first = false
+                            } else if let Some(stream_pts) = frame_start_pts {
+                                // Prevent long-video clock drift (e.g. after 40+ min or BT device swaps).
+                                let buffered = st.samples.len() as f64 / rate as f64;
+                                let expected = stream_pts - buffered;
+                                let drift = expected - st.clock;
+                                if drift.abs() > 0.25 {
+                                    st.clock = expected;
+                                } else if drift.abs() > 0.045 {
+                                    st.clock += drift * 0.25;
+                                }
                             }
                             st.samples.extend(samples);
                             break;
@@ -417,6 +518,12 @@ fn decode(
         }
         ensure!(!first, "no audio samples");
         while !sh.stop.load(Relaxed) && !sh.state.lock().unwrap().samples.is_empty() {
+            check_device(
+                &mut audio_out,
+                &mut rate,
+                &mut resample,
+                &mut last_device_check,
+            );
             nap()
         }
         let mut st = sh.state.lock().unwrap();
@@ -435,6 +542,7 @@ fn decode(
         let mut frame = frame::Video::empty();
         let mut rgb = frame::Video::empty();
         let mut first = true;
+        let mut dropped: u8 = 0;
         loop {
             if sh.stop.load(Relaxed) {
                 return Ok(());
@@ -459,7 +567,8 @@ fn decode(
                     state.clock
                 };
                 // Convert before the deadline, then present against the audio clock.
-                if !first && pts + 0.08 < clock {
+                if !first && dropped < 2 && pts + 0.09 < clock {
+                    dropped += 1;
                     continue;
                 }
                 let (w, h) = (frame.width(), frame.height());
@@ -477,26 +586,29 @@ fn decode(
                         frame.format(),
                         w,
                         h,
-                        format::Pixel::RGB24,
+                        format::Pixel::RGBA,
                         w,
                         h,
                         software::scaling::flag::Flags::BILINEAR,
                     )?),
                 };
                 scaler.run(&frame, &mut rgb)?;
-                let mut pixels = Vec::with_capacity((w * h) as usize);
-                for row in rgb.data(0).chunks(rgb.stride(0)).take(h as usize) {
-                    pixels.extend(
-                        row[..w as usize * 3]
-                            .as_chunks::<3>()
-                            .0
-                            .iter()
-                            .map(|p| egui::Color32::from_rgb(p[0], p[1], p[2])),
-                    );
-                }
+                let row_bytes = w as usize * 4;
+                let stride = rgb.stride(0);
                 // Finish the upload buffer before its deadline. Wake on actual
                 // audio progress instead of polling with the Windows sleep timer.
-                let next = ColorImage::new([w as _, h as _], pixels);
+                let next = if stride == row_bytes && rgb.data(0).len() >= row_bytes * h as usize {
+                    ColorImage::from_rgba_unmultiplied(
+                        [w as _, h as _],
+                        &rgb.data(0)[..row_bytes * h as usize],
+                    )
+                } else {
+                    let mut rgba = Vec::with_capacity(row_bytes * h as usize);
+                    for row in rgb.data(0).chunks(stride).take(h as usize) {
+                        rgba.extend_from_slice(&row[..row_bytes]);
+                    }
+                    ColorImage::from_rgba_unmultiplied([w as _, h as _], &rgba)
+                };
                 let mut st = sh.state.lock().unwrap();
                 while !first
                     && (st.paused || pts > st.clock + 0.005)
@@ -512,14 +624,19 @@ fn decode(
                 if st.finished || sh.stop.load(Relaxed) {
                     return Ok(());
                 }
-                if !first && pts + 0.065 < st.clock {
+                if !first && dropped < 2 && pts + 0.08 < st.clock {
+                    dropped += 1;
                     continue;
+                }
+                if first && !st.ready && st.clock > pts + 0.05 {
+                    st.clock = pts;
                 }
                 let stale = st.frame.replace(next);
                 st.ready = true;
                 drop(st);
                 drop(stale);
                 first = false;
+                dropped = 0;
                 sh.ctx.request_repaint();
             }
             if packet.is_none() {
