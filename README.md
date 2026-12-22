@@ -23,8 +23,8 @@ Extract the entire portable ZIP to a fresh folder, then open **ember.exe** insid
 ## Using Ember
 
 - Search for a video or channel, or use the clipboard button to open a YouTube link in the current tab.
-- Click the channel picture or name beneath a video to browse its uploads. Right-click the address for clipboard options, a tab to duplicate or close it, or a video or channel to open it in a new tab or copy its link. Right-click the player for playback controls. Click a video or channel with the middle mouse button to open a new tab.
-- Switching tabs stops decoding and preserves the position. Press Play to resume after returning. Use the circular arrows to skip ten seconds.
+- Click the channel picture or name beneath a video to browse its **Videos** (sorted by Latest, Popular, or Oldest) and **Playlists**, or scroll to the bottom of Home, Channels, Search, and Playlists to load more results automatically. Right-click the address for clipboard options, a tab to duplicate or close it, or a video, channel, or playlist to open it in a new tab, download a playlist offline, or copy its link.
+- Leaving or closing a playing video tab can pop it into a movable, resizable, theme-synced in-app miniplayer, and background tabs can keep playing **Audio only** or **Always play (video & audio)** (configurable in **Settings → Playback**). Use the circular arrows to skip ten seconds.
 - Hover or drag on the timeline for a timestamp and, when YouTube provides a storyboard, a scene preview. Seeking keeps the last frame visible with a loading spinner.
 - Click the resolution beside fullscreen to select a quality for this video. Auto uses your Settings limit. Switching resolution retains the current position and pause state while the new stream loads.
 - A thin full-width strip at the bottom of fullscreen fades during playback and returns when the pointer moves.
@@ -73,7 +73,7 @@ With automatic recovery enabled, Ember can reuse replacement streams for recent 
 
 Select **Download** under a video or in a video card’s right-click menu. Ember queues one video at a time and requests an MP4 up to the selected quality. Only download videos you have permission to save. Some videos may be unavailable. The download action runs the bundled yt-dlp and FFmpeg tools independently of automatic playback recovery.
 
-Open **Library → Downloads** to see progress, cancel a transfer, retry a failure or play a saved MP4 directly in Ember. Downloads, local thumbnails, and offline English/Turkish subtitles are stored inside Ember’s own `Downloads` folder (removed automatically if you uninstall Ember, and preserved on upgrades). Create custom lists to organize offline videos via drag-and-drop or the right-click menu without duplicating MP4 files on disk, and play any list with an Up Next playlist sidebar and auto-advance. **Open folder** opens Ember’s `Downloads` folder. Keep Ember open until downloads finish. Unfinished transfers can leave data in the `.partial` subfolder. Use **Refresh** after moving files.
+Open **Library → Downloads** to switch between the stacked **Lists** overview and **All Downloads**, see progress, cancel a transfer, retry a failure, or play a saved MP4 directly in Ember. Downloads, local thumbnails, and offline English/Turkish subtitles are stored inside Ember’s own `Downloads` folder (removed automatically if you uninstall Ember, and preserved on upgrades). Create custom lists to organize offline videos via drag-and-drop or the right-click menu without duplicating MP4 files on disk, queue an entire YouTube playlist offline in one click, and play any list with an Up Next playlist sidebar and auto-advance. **Open folder** opens Ember’s `Downloads` folder. Keep Ember open until downloads finish. Unfinished transfers can leave data in the `.partial` subfolder. Use **Refresh** after moving files.
 
 ## Desktop and player controls
 
