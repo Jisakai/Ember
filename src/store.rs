@@ -274,6 +274,22 @@ impl Store {
             .execute("INSERT INTO offline_lists(name) VALUES(?)", [name])?;
         Ok(self.db.last_insert_rowid())
     }
+    pub fn find_or_create_offline_list(&self, name: &str) -> Result<i64> {
+        let name = name.trim();
+        let name = if name.is_empty() { "Playlist" } else { name };
+        if let Some(id) = self
+            .db
+            .query_row(
+                "SELECT id FROM offline_lists WHERE name = ? COLLATE NOCASE",
+                [name],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Ok(id);
+        }
+        self.create_offline_list(name)
+    }
     pub fn rename_offline_list(&self, id: i64, name: &str) -> Result<()> {
         let name = name.trim();
         anyhow::ensure!(!name.is_empty(), "Enter a list name");

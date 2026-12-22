@@ -34,6 +34,11 @@ pub struct Tab {
     pub lists: Vec<(i64, String)>,
     pub subscribed: bool,
     pub home_stale: bool,
+    pub home_exhausted: bool,
+    pub channel_playlists: bool,
+    pub channel_sort: usize,
+    pub sort_chips: Vec<(String, String)>,
+    pub playlists_params: String,
     pub subtitle_lang: Option<String>,
     pub subtitle_cues: Vec<crate::subtitles::Cue>,
     pub subtitle_loading: bool,
@@ -63,6 +68,8 @@ pub enum Job {
     RangeCheck,
     Avatars,
     Page,
+    ChannelView,
+    PlaylistDownload,
     Related,
     More,
     Comments,
@@ -789,12 +796,149 @@ impl App {
             _ => self.current().busy = false,
         }
     }
+    pub fn select_channel_tab(&mut self, playlists: bool) {
+        let Page::Channel(id, _) = self.tab().page.clone() else {
+            return;
+        };
+        let cid = if self.tab().data.channel_id.is_empty() {
+            id.clone()
+        } else {
+            self.tab().data.channel_id.clone()
+        };
+        let url = Page::Channel(id.clone(), String::new()).url();
+        let params = if playlists {
+            if self.tab().playlists_params.is_empty() {
+                api::CHANNEL_PLAYLISTS_PARAMS.to_owned()
+            } else {
+                self.tab().playlists_params.clone()
+            }
+        } else {
+            api::CHANNEL_VIDEOS_PARAMS.to_owned()
+        };
+        {
+            let t = self.current();
+            t.channel_playlists = playlists;
+            if !playlists {
+                t.channel_sort = 0;
+            }
+            t.local_query.clear();
+            t.page = Page::Channel(id, String::new());
+            t.busy = true;
+            t.loading_more = false;
+            t.data.items.clear();
+            t.data.more.clear();
+            t.data.error.clear();
+        }
+        self.request(Job::ChannelView, move || {
+            api::channel_feed(&cid, &url, &params, "", "")
+        });
+    }
+    pub fn select_channel_sort(&mut self, idx: usize) {
+        let Page::Channel(id, _) = self.tab().page.clone() else {
+            return;
+        };
+        let cid = if self.tab().data.channel_id.is_empty() {
+            id.clone()
+        } else {
+            self.tab().data.channel_id.clone()
+        };
+        let url = Page::Channel(id, String::new()).url();
+        let token = self
+            .tab()
+            .sort_chips
+            .get(idx)
+            .map(|(_, tok)| tok.clone())
+            .unwrap_or_default();
+        if idx > 0 && token.is_empty() {
+            return;
+        }
+        {
+            let t = self.current();
+            t.channel_playlists = false;
+            t.channel_sort = idx;
+            t.busy = true;
+            t.loading_more = false;
+            t.data.items.clear();
+            t.data.more.clear();
+            t.data.error.clear();
+        }
+        self.request(Job::ChannelView, move || {
+            api::channel_feed(&cid, &url, api::CHANNEL_VIDEOS_PARAMS, "", &token)
+        });
+    }
+    pub fn download_playlist_items(&mut self, title: &str, items: &[Item]) {
+        let videos: Vec<Item> = items
+            .iter()
+            .filter(|i| !i.is_channel && !i.is_playlist && i.id.len() == 11)
+            .cloned()
+            .collect();
+        if videos.is_empty() {
+            self.notify("No downloadable videos in this playlist");
+            return;
+        }
+        let list_name = title.trim();
+        let list_name = if list_name.is_empty() {
+            "Playlist"
+        } else {
+            list_name
+        };
+        let Some(list_id) = self.check(self.db.find_or_create_offline_list(list_name)) else {
+            return;
+        };
+        let cap = self.prefs.quality;
+        let audio_lang = self.prefs.audio_lang.clone();
+        let (queued, linked) =
+            self.downloads
+                .enqueue_playlist(&self.db, list_id, &videos, cap, &audio_lang);
+        let msg = if queued > 0 && linked > 0 {
+            format!("Queued {queued} videos (+{linked} already saved) into “{list_name}”")
+        } else if queued > 0 {
+            format!("Queued {queued} videos into offline list “{list_name}”")
+        } else if linked > 0 {
+            format!("All {linked} saved videos added to offline list “{list_name}”")
+        } else {
+            format!("Playlist videos are already queued for “{list_name}”")
+        };
+        self.notify(msg);
+        self.ctx.request_repaint();
+    }
+    pub fn download_remote_playlist(&mut self, playlist_id: String, fallback_title: String) {
+        self.notify(format!("Loading “{fallback_title}” for offline download…"));
+        self.request(Job::PlaylistDownload, move || {
+            let (title, items) = api::playlist_all_items(&playlist_id, 200)?;
+            Ok(Data {
+                title: if title.is_empty() {
+                    fallback_title
+                } else {
+                    title
+                },
+                items,
+                ..Default::default()
+            })
+        });
+    }
     pub fn more(&mut self) {
+        if self.tab().loading_more || self.tab().busy {
+            return;
+        }
         let p = self.tab().page.clone();
         let token = self.tab().data.more.clone();
         self.current().loading_more = true;
         if matches!(p, Page::Watch(_)) {
             self.request(Job::Comments, move || api::comments(&token))
+        } else if p == Page::Home && token.is_empty() {
+            let mut profile = if self.prefs.personalized {
+                self.check(self.db.profile()).unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            if !self.prefs.hide_watched {
+                profile.watched.clear();
+            }
+            profile.boosted = self.prefs.boosted.clone();
+            let topics = self.prefs.topics(self.topic_offset);
+            self.topic_offset = self.topic_offset.wrapping_add(1);
+            self.request(Job::More, move || api::home(profile, topics))
         } else {
             self.request(Job::More, move || api::feed(&p, &token))
         }
@@ -936,6 +1080,13 @@ impl App {
             }
         }
         while let Ok((id, kind, result)) = self.rx.try_recv() {
+            if matches!(kind, Job::PlaylistDownload) {
+                match result {
+                    Ok(d) => self.download_playlist_items(&d.title, &d.items),
+                    Err(e) => self.notify(format!("Could not load playlist: {e}")),
+                }
+                continue;
+            }
             let Some(n) = self.tabs.iter().position(|t| t.id == id) else {
                 continue;
             };
@@ -998,7 +1149,7 @@ impl App {
                     continue;
                 }
             }
-            if matches!(kind, Job::Page | Job::Resolver) {
+            if matches!(kind, Job::Page | Job::ChannelView | Job::Resolver) {
                 t.busy = false
             }
             if matches!(kind, Job::More | Job::Comments) {
@@ -1031,12 +1182,23 @@ impl App {
                 d.items.retain(|i| !i.short);
             }
             match kind {
-                Job::RangeCheck | Job::Avatars => unreachable!(),
+                Job::RangeCheck | Job::Avatars | Job::PlaylistDownload => unreachable!(),
                 Job::Resolver => {
                     t.data.streams = d.streams;
                     if n == self.active {
                         self.start()
                     }
+                }
+                Job::ChannelView => {
+                    if !d.sort_chips.is_empty() {
+                        t.sort_chips = std::mem::take(&mut d.sort_chips);
+                    }
+                    if !d.playlists_params.is_empty() {
+                        t.playlists_params = std::mem::take(&mut d.playlists_params);
+                    }
+                    t.data.items = d.items;
+                    t.data.more = d.more;
+                    t.data.error.clear();
                 }
                 Job::Page => {
                     if let Some(video) = &d.video {
@@ -1045,6 +1207,12 @@ impl App {
                         d.items = std::mem::take(&mut t.data.items);
                         d.more = std::mem::take(&mut t.data.more);
                         d.comments = std::mem::take(&mut t.data.comments);
+                    }
+                    if !d.sort_chips.is_empty() {
+                        t.sort_chips = std::mem::take(&mut d.sort_chips);
+                    }
+                    if !d.playlists_params.is_empty() {
+                        t.playlists_params = std::mem::take(&mut d.playlists_params);
                     }
                     t.subscribed = self.db.subscribed(&d.channel_id);
                     if t.subscribed && !d.channel_id.is_empty() && !d.avatar.is_empty() {
@@ -1071,7 +1239,17 @@ impl App {
                     }
                 }
                 Job::More => {
-                    t.data.items.extend(d.items);
+                    let existing: HashSet<String> =
+                        t.data.items.iter().map(|i| i.id.clone()).collect();
+                    let before = t.data.items.len();
+                    for item in d.items {
+                        if !existing.contains(&item.id) {
+                            t.data.items.push(item);
+                        }
+                    }
+                    if t.page == Page::Home && t.data.items.len() == before && d.more.is_empty() {
+                        t.home_exhausted = true;
+                    }
                     t.data.more = d.more;
                     t.data.error.clear()
                 }

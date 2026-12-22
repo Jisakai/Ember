@@ -121,11 +121,15 @@ pub struct Item {
     pub duration: String,
     pub info: String,
     pub is_channel: bool,
+    #[serde(default)]
+    pub is_playlist: bool,
 }
 impl Item {
     pub fn page(&self) -> Page {
         if self.is_channel {
             Page::Channel(self.id.clone(), String::new())
+        } else if self.is_playlist {
+            Page::Remote(self.id.clone())
         } else {
             Page::Watch(self.id.clone())
         }

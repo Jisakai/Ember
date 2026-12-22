@@ -86,6 +86,8 @@ pub struct Data {
     pub comments: Vec<(String, String)>,
     pub more: String,
     pub channel_id: String,
+    pub sort_chips: Vec<(String, String)>,
+    pub playlists_params: String,
 }
 #[derive(Debug)]
 pub struct Storyboard {
@@ -337,34 +339,75 @@ fn thumb(v: &V) -> String {
         .unwrap_or(&V::Null)["url"])
 }
 fn item(v: &V, kind: &str) -> Option<Item> {
-    if excluded(v) {
+    let is_pl_kind = matches!(kind, "gridPlaylistRenderer" | "playlistRenderer");
+    if !is_pl_kind && kind != "lockupViewModel" && excluded(v) {
         return None;
     }
     let mut i = Item::default();
     if kind == "lockupViewModel" {
-        if v["contentType"] != "LOCKUP_CONTENT_TYPE_VIDEO" {
-            return None;
-        }
-        i.id = s(&v["contentId"]);
-        let meta = &v["metadata"]["lockupMetadataViewModel"];
-        i.title = label(&meta["title"]);
-        let rows = &meta["metadata"]["contentMetadataViewModel"]["metadataRows"];
-        let row = |n: usize| {
-            arr(&rows[n]["metadataParts"])
-                .iter()
-                .map(|p| label(&p["text"]))
-                .collect::<Vec<_>>()
-                .join(" · ")
-        };
-        if arr(rows).len() > 1 {
-            i.channel = row(0);
-            i.info = row(1)
+        let ct = s(&v["contentType"]);
+        if ct == "LOCKUP_CONTENT_TYPE_PLAYLIST" || ct == "LOCKUP_CONTENT_TYPE_COURSE" {
+            i.is_playlist = true;
+            i.id = s(&v["contentId"]);
+            let meta = &v["metadata"]["lockupMetadataViewModel"];
+            i.title = label(&meta["title"]);
+            i.thumb = thumb(get(&v["contentImage"], "sources"));
+            i.duration = label(&get(v, "thumbnailBadgeViewModel")["text"]);
+            i.info = if ct == "LOCKUP_CONTENT_TYPE_COURSE" {
+                "Course".into()
+            } else {
+                "Playlist".into()
+            };
         } else {
-            i.info = row(0)
+            if ct != "LOCKUP_CONTENT_TYPE_VIDEO" || excluded(v) {
+                return None;
+            }
+            i.id = s(&v["contentId"]);
+            let meta = &v["metadata"]["lockupMetadataViewModel"];
+            i.title = label(&meta["title"]);
+            let rows = &meta["metadata"]["contentMetadataViewModel"]["metadataRows"];
+            let row = |n: usize| {
+                arr(&rows[n]["metadataParts"])
+                    .iter()
+                    .map(|p| label(&p["text"]))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
+            if arr(rows).len() > 1 {
+                i.channel = row(0);
+                i.info = row(1)
+            } else {
+                i.info = row(0)
+            }
+            i.owner = s(get(meta, "browseId"));
+            i.thumb = thumb(get(&v["contentImage"], "sources"));
+            i.duration = label(&get(v, "thumbnailBadgeViewModel")["text"]);
         }
-        i.owner = s(get(meta, "browseId"));
-        i.thumb = thumb(get(&v["contentImage"], "sources"));
-        i.duration = label(&get(v, "thumbnailBadgeViewModel")["text"]);
+    } else if is_pl_kind {
+        i.is_playlist = true;
+        i.id = s(&v["playlistId"]);
+        i.title = label(&v["title"]);
+        i.thumb = thumb(&v["thumbnail"]["thumbnails"]);
+        if i.thumb.is_empty() {
+            i.thumb = thumb(&v["thumbnails"][0]["thumbnails"]);
+        }
+        let cnt = label(&v["videoCountShortText"]);
+        i.duration = if !cnt.is_empty() {
+            format!("{cnt} videos")
+        } else {
+            let full = label(&v["videoCountText"]);
+            if !full.is_empty() {
+                full
+            } else {
+                let n = label(&v["videoCount"]);
+                if !n.is_empty() {
+                    format!("{n} videos")
+                } else {
+                    String::new()
+                }
+            }
+        };
+        i.info = "Playlist".into();
     } else {
         i.is_channel = kind == "channelRenderer";
         i.id = s(&v[if i.is_channel { "channelId" } else { "videoId" }]);
@@ -402,6 +445,8 @@ fn collect(v: &V, out: &mut Data, seen: &mut HashSet<String>) {
                     | "gridVideoRenderer"
                     | "compactVideoRenderer"
                     | "playlistVideoRenderer"
+                    | "gridPlaylistRenderer"
+                    | "playlistRenderer"
                     | "channelRenderer"
                     | "lockupViewModel" => {
                         if let Some(i) = item(x, k)
@@ -469,30 +514,142 @@ fn params(f: Filters) -> String {
         .encode(bytes)
         .replace('=', "%3D")
 }
+pub const CHANNEL_VIDEOS_PARAMS: &str = "EgZ2aWRlb3PyBgQKAjoA";
+pub const CHANNEL_PLAYLISTS_PARAMS: &str = "EglwbGF5bGlzdHPyBgoKCEIGCgIQaCIA";
+
+fn extract_channel_meta(r: &V, d: &mut Data) {
+    for tab in arr(&r["contents"]["twoColumnBrowseResultsRenderer"]["tabs"]) {
+        let tr = &tab["tabRenderer"];
+        if tr.is_null() {
+            continue;
+        }
+        let ep = &tr["endpoint"]["browseEndpoint"];
+        let base_url = s(&ep["canonicalBaseUrl"]);
+        let title = s(&tr["title"]);
+        let p = s(&ep["params"]);
+        if !p.is_empty()
+            && (base_url.ends_with("/playlists") || title.eq_ignore_ascii_case("playlists"))
+        {
+            d.playlists_params = p;
+        }
+        if tr["selected"] == true {
+            let header = &tr["content"]["richGridRenderer"]["header"];
+            for c in arr(&header["chipBarViewModel"]["chips"]) {
+                let cv = &c["chipViewModel"];
+                let text = s(&cv["text"]);
+                let tok = s(&cv["tapCommand"]["innertubeCommand"]["continuationCommand"]["token"]);
+                if !text.is_empty() && !tok.is_empty() {
+                    d.sort_chips.push((text, tok));
+                }
+            }
+            if d.sort_chips.is_empty() {
+                for c in arr(&header["feedFilterChipBarRenderer"]["contents"]) {
+                    let cr = &c["chipCloudChipRenderer"];
+                    let text = label(&cr["text"]);
+                    let tok = s(&cr["navigationEndpoint"]["continuationCommand"]["token"]);
+                    if !text.is_empty() && !tok.is_empty() {
+                        d.sort_chips.push((text, tok));
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn channel_feed(
+    id: &str,
+    url: &str,
+    tab_params: &str,
+    query: &str,
+    token: &str,
+) -> Result<Data> {
+    let mut d = Data::default();
+    let resolved_id = if token.is_empty() && (id.starts_with('@') || id.contains('/')) {
+        let r = post("navigation/resolve_url", json!({"url": url}), "WEB")?;
+        s(&r["endpoint"]["browseEndpoint"]["browseId"])
+    } else {
+        id.to_owned()
+    };
+    ensure!(!resolved_id.is_empty(), "Channel not found");
+    d.channel_id = resolved_id.clone();
+    let body = if !token.is_empty() {
+        json!({"continuation": token})
+    } else if !query.is_empty() {
+        json!({"browseId": resolved_id, "params": "EgZzZWFyY2jyBgQKAloA", "query": query})
+    } else {
+        let p = if tab_params.is_empty() {
+            CHANNEL_VIDEOS_PARAMS
+        } else {
+            tab_params
+        };
+        json!({"browseId": resolved_id, "params": p})
+    };
+    let r = post("browse", body, "WEB")?;
+    let channel = get(&r["metadata"], "channelMetadataRenderer");
+    d.avatar = thumb(&channel["avatar"]["thumbnails"]);
+    d.title = label(&channel["title"]);
+    if d.title.is_empty() {
+        d.title = label(
+            get(&r["header"], "dynamicTextViewModel")
+                .get("text")
+                .unwrap_or(&V::Null),
+        )
+    }
+    extract_channel_meta(&r, &mut d);
+    collect(&r, &mut d, &mut HashSet::new());
+    if d.items.is_empty()
+        && let Some(alert) = find(&r, "alertRenderer")
+    {
+        bail!("{}", label(&alert["text"]))
+    }
+    Ok(d)
+}
+
+pub fn playlist_all_items(id: &str, max_items: usize) -> Result<(String, Vec<Item>)> {
+    let page = Page::Remote(id.to_owned());
+    let mut first = feed(&page, "")?;
+    let title = first.title.clone();
+    let mut items: Vec<Item> = first
+        .items
+        .into_iter()
+        .filter(|i| !i.is_channel && !i.is_playlist)
+        .take(max_items)
+        .collect();
+    let mut seen: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
+    let mut token = first.more;
+    let mut rounds = 0;
+    while !token.is_empty() && items.len() < max_items && rounds < 3 {
+        rounds += 1;
+        let Ok(next) = feed(&page, &token) else {
+            break;
+        };
+        let mut added = 0;
+        for it in next.items {
+            if !it.is_channel && !it.is_playlist && seen.insert(it.id.clone()) {
+                items.push(it);
+                added += 1;
+                if items.len() >= max_items {
+                    break;
+                }
+            }
+        }
+        if added == 0 {
+            break;
+        }
+        token = next.more;
+    }
+    Ok((title, items))
+}
+
 pub fn feed(page: &Page, token: &str) -> Result<Data> {
+    if let Page::Channel(id, q) = page {
+        return channel_feed(id, &page.url(), CHANNEL_VIDEOS_PARAMS, q, token);
+    }
     let mut d = Data::default();
     let (method, body) = match page {
         Page::Search(q, f) => ("search", json!({"query":q,"params":params(*f)})),
         Page::Home => ("browse", json!({"browseId":"FEwhat_to_watch"})),
         Page::Remote(id) => ("browse", json!({"browseId":format!("VL{id}")})),
-        Page::Channel(id, q) => {
-            let id = if token.is_empty() && (id.starts_with('@') || id.contains('/')) {
-                let r = post("navigation/resolve_url", json!({"url":page.url()}), "WEB")?;
-                s(&r["endpoint"]["browseEndpoint"]["browseId"])
-            } else {
-                id.clone()
-            };
-            ensure!(!id.is_empty(), "Channel not found");
-            d.channel_id = id.clone();
-            (
-                "browse",
-                if q.is_empty() {
-                    json!({"browseId":id,"params":"EgZ2aWRlb3PyBgQKAjoA"})
-                } else {
-                    json!({"browseId":id,"params":"EgZzZWFyY2jyBgQKAloA","query":q})
-                },
-            )
-        }
         _ => bail!("Local page"),
     };
     let r = post(
@@ -1486,4 +1643,116 @@ fn wider_topics_get_space() {
             .collect::<Vec<_>>(),
         ["state machines", "survival", "game dev", "indie games"]
     );
+}
+
+#[test]
+fn parses_channel_sort_chips_and_playlist_lockups() {
+    let payload = json!({
+        "contents": {
+            "twoColumnBrowseResultsRenderer": {
+                "tabs": [
+                    {
+                        "tabRenderer": {
+                            "title": "Videos",
+                            "selected": true,
+                            "content": {
+                                "richGridRenderer": {
+                                    "header": {
+                                        "chipBarViewModel": {
+                                            "chips": [
+                                                {
+                                                    "chipViewModel": {
+                                                        "text": "Latest",
+                                                        "tapCommand": {
+                                                            "innertubeCommand": {
+                                                                "continuationCommand": { "token": "tok_latest" }
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "chipViewModel": {
+                                                        "text": "Popular",
+                                                        "tapCommand": {
+                                                            "innertubeCommand": {
+                                                                "continuationCommand": { "token": "tok_popular" }
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "chipViewModel": {
+                                                        "text": "Oldest",
+                                                        "tapCommand": {
+                                                            "innertubeCommand": {
+                                                                "continuationCommand": { "token": "tok_oldest" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "tabRenderer": {
+                            "title": "Playlists",
+                            "endpoint": {
+                                "browseEndpoint": {
+                                    "params": "EglwbGF5bGlzdHPyBgoKCEIGCgIQaCIA",
+                                    "canonicalBaseUrl": "/@example/playlists"
+                                }
+                            }
+                        }
+                    }
+                ]
+            }
+        }
+    });
+    let mut data = Data::default();
+    extract_channel_meta(&payload, &mut data);
+    assert_eq!(data.playlists_params, "EglwbGF5bGlzdHPyBgoKCEIGCgIQaCIA");
+    assert_eq!(
+        data.sort_chips,
+        vec![
+            ("Latest".into(), "tok_latest".into()),
+            ("Popular".into(), "tok_popular".into()),
+            ("Oldest".into(), "tok_oldest".into()),
+        ]
+    );
+
+    let pl_lockup = json!({
+        "contentId": "PL12345",
+        "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+        "contentImage": {
+            "collectionThumbnailViewModel": {
+                "primaryThumbnail": {
+                    "thumbnailViewModel": {
+                        "image": { "sources": [{ "url": "https://i.ytimg.com/vi/abc/hqdefault.jpg", "width": 480 }] },
+                        "overlays": [{
+                            "thumbnailOverlayBadgeViewModel": {
+                                "thumbnailBadges": [{
+                                    "thumbnailBadgeViewModel": { "text": "14 videos" }
+                                }]
+                            }
+                        }]
+                    }
+                }
+            }
+        },
+        "metadata": {
+            "lockupMetadataViewModel": {
+                "title": { "content": "EA FC 25 Kariyeri" }
+            }
+        }
+    });
+    let parsed = item(&pl_lockup, "lockupViewModel").expect("playlist lockup");
+    assert!(parsed.is_playlist);
+    assert_eq!(parsed.id, "PL12345");
+    assert_eq!(parsed.title, "EA FC 25 Kariyeri");
+    assert_eq!(parsed.duration, "14 videos");
+    assert_eq!(parsed.page(), Page::Remote("PL12345".into()));
 }

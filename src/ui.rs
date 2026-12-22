@@ -547,6 +547,24 @@ impl App {
                     );
                 }
                 let image = Rect::from_min_size(pos, vec2(width, h));
+                if i.is_playlist {
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            pos2(image.left() + 12., image.top() - 7.),
+                            pos2(image.right() - 12., image.top() - 2.),
+                        ),
+                        4,
+                        colors.line,
+                    );
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            pos2(image.left() + 6., image.top() - 3.5),
+                            pos2(image.right() - 6., image.top() + 2.),
+                        ),
+                        6,
+                        colors.active,
+                    );
+                }
                 p.rect_filled(image, 8, colors.tile);
                 let tex = self.thumb(&i.thumb);
                 if i.is_channel {
@@ -580,7 +598,12 @@ impl App {
                     );
                 }
                 if !i.duration.is_empty() {
-                    let g = p.layout_no_wrap(i.duration.clone(), med(12.), WHITE);
+                    let badge_txt = if i.is_playlist {
+                        format!("≡  {}", i.duration)
+                    } else {
+                        i.duration.clone()
+                    };
+                    let g = p.layout_no_wrap(badge_txt, med(12.), WHITE);
                     let pos = image.right_bottom() - g.size() - vec2(11., 8.);
                     p.rect_filled(
                         Rect::from_min_size(pos, g.size()).expand2(vec2(5., 3.)),
@@ -621,6 +644,7 @@ impl App {
                         ui.close()
                     }
                     if !i.is_channel
+                        && !i.is_playlist
                         && i.owner.starts_with("UC")
                         && ui.button("Open channel in new tab").clicked()
                     {
@@ -633,6 +657,7 @@ impl App {
                         ui.close()
                     }
                     if !i.is_channel
+                        && !i.is_playlist
                         && let Ok(lists) = self.db.lists()
                         && !lists.is_empty()
                     {
@@ -1149,9 +1174,15 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
         });
     }
     fn pagination(&mut self, ui: &mut Ui) {
+        let can_home_more = self.tab().page == Page::Home
+            && !self.tab().data.items.is_empty()
+            && !self.tab().home_exhausted;
         if self.tab().loading_more {
-            ui.spinner();
-        } else if !self.tab().data.more.is_empty()
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(txt("Loading more…", 13., Palette::for_ui(ui).muted));
+            });
+        } else if (!self.tab().data.more.is_empty() || can_home_more)
             && ui
                 .button(
                     if self.tab().data.comments.is_empty()
@@ -1292,17 +1323,121 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                     self.subscribe(ui);
                 },
             );
-            ui.add_space(10.);
-            if Input::search(&mut self.current().local_query)
-                .placeholder("Search this channel")
-                .width(300.)
-                .show(ui)
-                .submitted
-            {
+            ui.add_space(12.);
+            let mut switch_tab: Option<bool> = None;
+            let mut search_channel = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10., 6.);
+                for (is_pl, label) in [(false, "Videos"), (true, "Playlists")] {
+                    let selected = self.tab().channel_playlists == is_pl;
+                    let btn = ui.add(
+                        Button::new(txt(
+                            label,
+                            14.5,
+                            if selected { colors.white } else { colors.muted },
+                        ))
+                        .corner_radius(10)
+                        .fill(if selected {
+                            colors.active
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(Stroke::new(1., if selected { ACCENT } else { colors.line })),
+                    );
+                    if btn.clicked() && !selected {
+                        switch_tab = Some(is_pl);
+                    }
+                }
+                ui.add_space(6.);
+                if Input::search(&mut self.current().local_query)
+                    .placeholder("Search this channel")
+                    .width(260.)
+                    .show(ui)
+                    .submitted
+                {
+                    search_channel = true;
+                }
+            });
+            if let Some(is_pl) = switch_tab {
+                self.select_channel_tab(is_pl);
+            } else if search_channel {
                 self.open(
                     Page::Channel(id.clone(), self.tab().local_query.clone()),
                     false,
-                )
+                );
+            } else if !self.tab().channel_playlists && self.tab().local_query.is_empty() {
+                let chips = self.tab().sort_chips.clone();
+                if !chips.is_empty() {
+                    ui.add_space(8.);
+                    let cur_sort = self.tab().channel_sort;
+                    let mut next_sort = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8., 6.);
+                        for (idx, (label, _)) in chips.iter().enumerate() {
+                            let active_chip = idx == cur_sort;
+                            let btn = ui.add(
+                                Button::new(txt(
+                                    label,
+                                    13.,
+                                    if active_chip {
+                                        colors.white
+                                    } else {
+                                        colors.body
+                                    },
+                                ))
+                                .corner_radius(14)
+                                .fill(if active_chip {
+                                    colors.active
+                                } else {
+                                    colors.tile
+                                })
+                                .stroke(Stroke::new(
+                                    1.,
+                                    if active_chip { ACCENT } else { colors.line },
+                                )),
+                            );
+                            if btn.clicked() && !active_chip {
+                                next_sort = Some(idx);
+                            }
+                        }
+                    });
+                    if let Some(idx) = next_sort {
+                        self.select_channel_sort(idx);
+                    }
+                }
+            }
+        } else if matches!(page, Page::Remote(_) | Page::List(..)) {
+            let title = self.tab().title().to_owned();
+            let count = self
+                .tab()
+                .data
+                .items
+                .iter()
+                .filter(|i| !i.is_channel && !i.is_playlist)
+                .count();
+            let mut download_all = false;
+            ui.horizontal_wrapped(|ui| {
+                heading(ui, &title);
+                if !self.tab().busy && count > 0 {
+                    ui.add_space(10.);
+                    if ui
+                        .button(txt(
+                            &format!("Download playlist offline ({count})"),
+                            13.5,
+                            ACCENT,
+                        ))
+                        .on_hover_text(
+                            "Queue all videos in this playlist into a matching offline list",
+                        )
+                        .clicked()
+                    {
+                        download_all = true;
+                    }
+                }
+            });
+            if download_all {
+                let items = self.tab().data.items.clone();
+                self.download_playlist_items(&title, &items);
             }
         } else {
             heading(ui, self.tab().title())
@@ -2039,7 +2174,7 @@ impl App {
                     return;
                 }
                 let id = self.tab().id;
-                ScrollArea::vertical()
+                let scroll = ScrollArea::vertical()
                     .id_salt(id)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -2064,6 +2199,31 @@ impl App {
                                 self.content(ui);
                             });
                     });
+                let near_bottom = scroll.state.offset.y > 40.
+                    && scroll.content_size.y > scroll.inner_rect.height() + 40.
+                    && scroll.state.offset.y + scroll.inner_rect.height()
+                        >= scroll.content_size.y - 160.;
+                let pushing_down = ui.input(|i| {
+                    i.smooth_scroll_delta.y < -1.
+                        || scroll.state.offset.y + scroll.inner_rect.height()
+                            >= scroll.content_size.y - 36.
+                });
+                if near_bottom && pushing_down && !self.tab().busy && !self.tab().loading_more {
+                    let can_auto_more = match &self.tab().page {
+                        Page::Channel(..) | Page::Search(..) | Page::Remote(_) => {
+                            !self.tab().data.more.is_empty()
+                        }
+                        Page::Home => {
+                            !self.tab().data.items.is_empty()
+                                && self.tab().data.items.len() < 180
+                                && !self.tab().home_exhausted
+                        }
+                        _ => false,
+                    };
+                    if can_auto_more {
+                        self.more();
+                    }
+                }
             });
         if self.extra.pip {
             self.floating_video();
@@ -2736,6 +2896,60 @@ mod tests {
                 .is_empty()
         );
         app.prefs.set_backdrop_mode("acrylic");
+        // Verify Channel page Videos/Playlists tabs and Latest/Popular/Oldest sort chips.
+        app.current().page = Page::Channel("UC123".into(), String::new());
+        app.current().data.title = "Creator".into();
+        app.current().channel_playlists = false;
+        app.current().sort_chips = vec![
+            ("Latest".into(), "t1".into()),
+            ("Popular".into(), "t2".into()),
+            ("Oldest".into(), "t3".into()),
+        ];
+        let ch_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        for expected in ["Videos", "Playlists", "Latest", "Popular", "Oldest"] {
+            assert!(
+                ch_out
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == expected)),
+                "missing channel control {expected}"
+            );
+        }
+        // Verify remote playlist page shows one-click Download playlist offline button.
+        app.current().page = Page::Remote("PL123".into());
+        app.current().data.title = "Dev Course".into();
+        app.current().data.items = vec![
+            Item {
+                id: "aaaaaaaaaaa".into(),
+                title: "Lesson 1".into(),
+                ..Default::default()
+            },
+            Item {
+                id: "bbbbbbbbbbb".into(),
+                title: "Lesson 2".into(),
+                ..Default::default()
+            },
+        ];
+        let pl_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        assert!(
+            pl_out.shapes.iter().any(|s| matches!(
+                &s.shape,
+                Shape::Text(t) if t.galley.text().contains("Download playlist offline (2)")
+            )),
+            "missing Download playlist offline button"
+        );
         app.current().offline_playlist = None;
         app.current().data.streams = None;
         app.current().data.subtitles.clear();

@@ -76,6 +76,13 @@ impl App {
         if i.is_channel {
             return false;
         }
+        if i.is_playlist {
+            if ui.button("Download playlist offline").clicked() {
+                self.download_remote_playlist(i.id.clone(), i.title.clone());
+                ui.close();
+            }
+            return false;
+        }
         self.download_button(ui, i);
         if ui.button("Add to queue").clicked() {
             self.extra.queue.push_back(i.clone());

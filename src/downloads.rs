@@ -45,6 +45,13 @@ enum AssetUpdate {
     Toast(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum DownloadsView {
+    #[default]
+    Lists,
+    All,
+}
+
 #[derive(Clone)]
 struct Job {
     item: Item,
@@ -52,6 +59,7 @@ struct Job {
     audio_lang: String,
     attempt: u8,
     reason: String,
+    auto_list: Option<i64>,
 }
 
 struct Active {
@@ -81,6 +89,7 @@ pub struct Downloads {
     asset_tx: Sender<AssetUpdate>,
     asset_rx: Receiver<AssetUpdate>,
     backfill_attempted: HashSet<String>,
+    view: DownloadsView,
     selected_list: Option<i64>,
     new_list_name: String,
     renaming_list: Option<i64>,
@@ -102,6 +111,7 @@ impl Default for Downloads {
             asset_tx,
             asset_rx,
             backfill_attempted: HashSet::new(),
+            view: DownloadsView::Lists,
             selected_list: None,
             new_list_name: String::new(),
             renaming_list: None,
@@ -559,8 +569,58 @@ impl Downloads {
             audio_lang: audio_lang.to_owned(),
             attempt: 0,
             reason: String::new(),
+            auto_list: None,
         });
         "Added to Downloads"
+    }
+
+    pub fn enqueue_playlist(
+        &mut self,
+        db: &Store,
+        list_id: i64,
+        items: &[Item],
+        cap: u32,
+        audio_lang: &str,
+    ) -> (usize, usize) {
+        self.refresh();
+        let mut queued = 0usize;
+        let mut linked = 0usize;
+        for item in items {
+            if item.id.len() != 11 || item.is_channel || item.is_playlist {
+                continue;
+            }
+            if let Some(existing) = find_saved_file(&self.files, &item.id) {
+                if db.add_to_offline_list(list_id, &existing).unwrap_or(false) {
+                    linked += 1;
+                }
+                continue;
+            }
+            if let Some(active) = &mut self.active
+                && active.job.item.id == item.id
+            {
+                if active.job.auto_list.is_none() {
+                    active.job.auto_list = Some(list_id);
+                }
+                continue;
+            }
+            if let Some(existing_job) = self.queue.iter_mut().find(|j| j.item.id == item.id) {
+                if existing_job.auto_list.is_none() {
+                    existing_job.auto_list = Some(list_id);
+                }
+                continue;
+            }
+            self.failed.retain(|j| j.item.id != item.id);
+            self.queue.push_back(Job {
+                item: item.clone(),
+                cap,
+                audio_lang: audio_lang.to_owned(),
+                attempt: 0,
+                reason: String::new(),
+                auto_list: Some(list_id),
+            });
+            queued += 1;
+        }
+        (queued, linked)
     }
 
     pub fn tick(&mut self, ctx: &Context, db: &Store) -> Option<String> {
@@ -609,6 +669,9 @@ impl Downloads {
                     duration: a.job.item.duration.clone(),
                     ..Default::default()
                 });
+                if let Some(list_id) = a.job.auto_list {
+                    let _ = db.add_to_offline_list(list_id, &file_name);
+                }
                 self.spawn_assets_fetch(ctx, a.job.item.clone(), file_name, false);
                 return Some("Saved to Downloads".into());
             }
@@ -735,11 +798,54 @@ impl Downloads {
                 let name = self.new_list_name.trim().to_owned();
                 match db.create_offline_list(&name) {
                     Ok(id) => {
+                        self.view = DownloadsView::Lists;
                         self.selected_list = Some(id);
                         self.new_list_name.clear();
                         action = Some(DownloadAction::Notify(format!("Created list {name}")));
                     }
                     Err(e) => self.error = Some(e.to_string()),
+                }
+            }
+        });
+        ui.add_space(8.);
+
+        // Primary 2-tab top switcher: Lists (organization view) & All Downloads.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8., 6.);
+            for (v, label) in [
+                (DownloadsView::Lists, format!("Lists  ({})", lists.len())),
+                (
+                    DownloadsView::All,
+                    format!("All Downloads  ({})", self.files.len()),
+                ),
+            ] {
+                let active_tab = self.view == v;
+                let btn = ui.add(
+                    Button::new(txt(
+                        &label,
+                        14.,
+                        if active_tab {
+                            colors.white
+                        } else {
+                            colors.body
+                        },
+                    ))
+                    .corner_radius(16)
+                    .fill(if active_tab {
+                        colors.active
+                    } else {
+                        colors.tile
+                    })
+                    .stroke(Stroke::new(
+                        1.,
+                        if active_tab { ACCENT } else { colors.line },
+                    )),
+                );
+                if btn.clicked() {
+                    self.view = v;
+                    self.selected_list = None;
+                    self.confirm_delete_list = None;
+                    self.renaming_list = None;
                 }
             }
         });
@@ -803,133 +909,6 @@ impl Downloads {
             .inner
         });
 
-        // Custom list selector chips (also serve as drag-and-drop drop zones!).
-        let mut drop_target: Option<(i64, String)> = None;
-        let mut play_list_id: Option<i64> = None;
-        let pointer_pos = ui.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
-        let dragging_active = self.dragging.is_some();
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8., 6.);
-            let all_selected = self.selected_list.is_none();
-            let all_label = format!("All Downloads  ({})", self.files.len());
-            if ui
-                .add(
-                    Button::new(txt(
-                        &all_label,
-                        13.5,
-                        if all_selected {
-                            colors.white
-                        } else {
-                            colors.body
-                        },
-                    ))
-                    .corner_radius(16)
-                    .fill(if all_selected {
-                        colors.active
-                    } else {
-                        colors.tile
-                    })
-                    .stroke(Stroke::new(
-                        1.,
-                        if all_selected { ACCENT } else { colors.line },
-                    )),
-                )
-                .clicked()
-            {
-                self.selected_list = None;
-                self.confirm_delete_list = None;
-            }
-
-            for (id, name) in &lists {
-                let count = memberships
-                    .get(id)
-                    .map(|v| v.iter().filter(|f| file_paths.contains_key(*f)).count())
-                    .unwrap_or(0);
-                let selected = self.selected_list == Some(*id);
-                let label = format!("{name}  ({count})");
-                let btn = ui.add(
-                    Button::new(txt(
-                        &label,
-                        13.5,
-                        if selected { colors.white } else { colors.body },
-                    ))
-                    .corner_radius(16)
-                    .fill(if selected { colors.active } else { colors.tile })
-                    .stroke(Stroke::new(
-                        if dragging_active { 1.5 } else { 1. },
-                        if selected {
-                            ACCENT
-                        } else if dragging_active {
-                            Color32::from_rgba_unmultiplied(230, 25, 36, 130)
-                        } else {
-                            colors.line
-                        },
-                    )),
-                );
-                let drop_hover = dragging_active
-                    && pointer_pos.is_some_and(|pt| btn.rect.expand(4.).contains(pt));
-                if drop_hover {
-                    ui.painter().rect_stroke(
-                        btn.rect.expand(2.),
-                        18,
-                        Stroke::new(2., ACCENT),
-                        StrokeKind::Outside,
-                    );
-                    drop_target = Some((*id, name.clone()));
-                }
-                if btn.clicked() {
-                    self.selected_list = Some(*id);
-                    self.confirm_delete_list = None;
-                }
-                btn.context_menu(|ui| {
-                    ui.set_min_width(150.);
-                    if count > 0 && ui.button("Play list").clicked() {
-                        play_list_id = Some(*id);
-                        ui.close();
-                    }
-                    if ui.button("Rename list").clicked() {
-                        self.selected_list = Some(*id);
-                        self.renaming_list = Some(*id);
-                        self.rename_draft = name.clone();
-                        ui.close();
-                    }
-                    if ui.button(txt("Delete list", 14., ACCENT)).clicked() {
-                        self.selected_list = Some(*id);
-                        self.confirm_delete_list = Some(*id);
-                        ui.close();
-                    }
-                });
-            }
-        });
-        if dragging_active && !lists.is_empty() {
-            ui.add_space(4.);
-            ui.label(txt(
-                "Drop on a list above to add this video (files are not duplicated).",
-                12.5,
-                colors.muted,
-            ));
-        }
-        ui.add_space(10.);
-
-        // Build the ordered list of visible filenames for the active view.
-        let visible_files: Vec<String> = if let Some(list_id) = self.selected_list {
-            memberships
-                .get(&list_id)
-                .map(|v| {
-                    v.iter()
-                        .filter(|f| file_paths.contains_key(*f))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            self.files
-                .iter()
-                .filter_map(|p| Some(p.file_name()?.to_str()?.to_owned()))
-                .collect()
-        };
-
         // Helper to build an OfflinePlaylist snapshot for a given custom list.
         let make_playlist = |list_id: i64, start_index: usize| -> Option<OfflinePlaylist> {
             let list_name = lists
@@ -974,6 +953,310 @@ impl Downloads {
             })
         };
 
+        let mut drop_target: Option<(i64, String)> = None;
+        let mut play_list_id: Option<i64> = None;
+        let pointer_pos = ui.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+        let dragging_active = self.dragging.is_some();
+
+        // Main Lists organization view (YouTube-style playlist cards with cover preview & count).
+        if self.view == DownloadsView::Lists && self.selected_list.is_none() {
+            if lists.is_empty() {
+                ui.add_space(14.);
+                card(ui).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(txt(
+                        "Organize your offline downloads into lists (like DevVideos or Flights).",
+                        14.5,
+                        colors.white,
+                    ));
+                    ui.add_space(4.);
+                    ui.label(txt(
+                        "Create a list above, or download any YouTube playlist to automatically create an offline list.",
+                        13.,
+                        colors.muted,
+                    ));
+                    if !self.files.is_empty() {
+                        ui.add_space(8.);
+                        if ui
+                            .button(format!("View All Downloads ({})", self.files.len()))
+                            .clicked()
+                        {
+                            self.view = DownloadsView::All;
+                        }
+                    }
+                });
+                return action;
+            }
+            let gap = 18.;
+            let cols = (((ui.available_width() + gap) / 278.).floor() as usize).clamp(1, 7);
+            let width = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).floor();
+            let thumb_h = width * 9. / 16.;
+            let stack_pad = 10.;
+            let row_height = stack_pad + thumb_h + 76.;
+            let mut backfilled = 0;
+
+            for (row_idx, chunk) in lists.chunks(cols).enumerate() {
+                let (area, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::hover());
+                if !ui.is_rect_visible(area) {
+                    continue;
+                }
+                for (col_idx, (list_id, list_name)) in chunk.iter().enumerate() {
+                    let pos = area.min + vec2((width + gap) * col_idx as f32, 0.);
+                    let card_rect =
+                        Rect::from_min_size(pos, vec2(width, stack_pad + thumb_h + 62.));
+                    if !ui.is_rect_visible(card_rect) {
+                        continue;
+                    }
+                    let list_files: Vec<&String> = memberships
+                        .get(list_id)
+                        .map(|v| v.iter().filter(|f| file_paths.contains_key(*f)).collect())
+                        .unwrap_or_default();
+                    let count = list_files.len();
+                    let cover_key = list_files
+                        .first()
+                        .map(|file| {
+                            let meta = meta_map.get(*file);
+                            let key = local_thumb_key(&downloads_dir, file, meta);
+                            if key.is_empty() && backfilled < 4 {
+                                self.spawn_thumb_backfill(ui.ctx(), file, meta);
+                                backfilled += 1;
+                            }
+                            key
+                        })
+                        .unwrap_or_default();
+
+                    let res = ui
+                        .interact(
+                            card_rect,
+                            ui.scope_id()
+                                .with(("offline-list-card", row_idx, col_idx, list_id)),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand);
+
+                    let p = ui.painter();
+                    if res.hovered() || res.is_pointer_button_down_on() {
+                        p.rect_filled(
+                            card_rect.expand(6.),
+                            12,
+                            if res.is_pointer_button_down_on() {
+                                colors.active
+                            } else {
+                                colors.hover
+                            },
+                        );
+                    }
+                    // Stacked YouTube-style playlist top layers above the thumbnail.
+                    let image =
+                        Rect::from_min_size(pos + vec2(0., stack_pad), vec2(width, thumb_h));
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            pos2(image.left() + 14., image.top() - 8.),
+                            pos2(image.right() - 14., image.top() - 2.),
+                        ),
+                        4,
+                        colors.line,
+                    );
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            pos2(image.left() + 7., image.top() - 4.),
+                            pos2(image.right() - 7., image.top() + 2.),
+                        ),
+                        6,
+                        colors.active,
+                    );
+                    p.rect_filled(image, 8, colors.tile);
+                    if !cover_key.is_empty()
+                        && let Some(tex) = thumb(&cover_key)
+                    {
+                        cover(ui, &tex, image, 8);
+                    } else {
+                        let c = image.center();
+                        p.circle_filled(c, 22., Color32::from_black_alpha(110));
+                        for dy in [-6., 0., 6.] {
+                            p.line_segment(
+                                [c + vec2(-9., dy), c + vec2(9., dy)],
+                                Stroke::new(2., Color32::WHITE),
+                            );
+                        }
+                    }
+                    rim(p, image, 8, res.hovered() || res.context_menu_opened());
+
+                    // Bottom-right count badge (e.g. "≡  5 videos").
+                    let count_text = if count == 1 {
+                        "≡  1 video".to_owned()
+                    } else {
+                        format!("≡  {count} videos")
+                    };
+                    let g = p.layout_no_wrap(count_text, med(12.), Color32::WHITE);
+                    let bpos = image.right_bottom() - g.size() - vec2(11., 8.);
+                    p.rect_filled(
+                        Rect::from_min_size(bpos, g.size()).expand2(vec2(6., 3.)),
+                        4,
+                        Color32::from_black_alpha(210),
+                    );
+                    p.galley(bpos, g, Color32::WHITE);
+
+                    // List name & subtitle.
+                    elide(
+                        ui,
+                        Rect::from_min_size(
+                            pos + vec2(2., stack_pad + thumb_h + 10.),
+                            vec2(width - 4., 21.),
+                        ),
+                        list_name,
+                        bold(15.),
+                        colors.white,
+                    );
+                    let sub = if count == 0 {
+                        "Empty list · Drag videos from All Downloads"
+                    } else {
+                        "Offline list · View full playlist"
+                    };
+                    elide(
+                        ui,
+                        Rect::from_min_size(
+                            pos + vec2(2., stack_pad + thumb_h + 34.),
+                            vec2(width - 4., 17.),
+                        ),
+                        sub,
+                        reg(12.5),
+                        colors.muted,
+                    );
+
+                    if res.clicked() {
+                        self.selected_list = Some(*list_id);
+                        self.confirm_delete_list = None;
+                    }
+                    res.context_menu(|ui| {
+                        ui.set_min_width(160.);
+                        if ui.button("Open list").clicked() {
+                            self.selected_list = Some(*list_id);
+                            self.confirm_delete_list = None;
+                            ui.close();
+                        }
+                        if count > 0 && ui.button("Play all").clicked() {
+                            play_list_id = Some(*list_id);
+                            ui.close();
+                        }
+                        if ui.button("Rename list").clicked() {
+                            self.selected_list = Some(*list_id);
+                            self.renaming_list = Some(*list_id);
+                            self.rename_draft = list_name.clone();
+                            ui.close();
+                        }
+                        if ui.button(txt("Delete list", 14., ACCENT)).clicked() {
+                            self.selected_list = Some(*list_id);
+                            self.confirm_delete_list = Some(*list_id);
+                            ui.close();
+                        }
+                    });
+                }
+            }
+            if let Some(pid) = play_list_id
+                && let Some(pl) = make_playlist(pid, 0)
+            {
+                let file = pl.items[0].file.clone();
+                action = Some(DownloadAction::Play {
+                    file,
+                    playlist: Some(pl),
+                });
+            }
+            return action;
+        }
+
+        // In All Downloads view, always show the user's lists row as quick chips & drag-and-drop targets!
+        if self.view == DownloadsView::All && !lists.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8., 6.);
+                ui.label(txt("Your lists:", 13., colors.muted));
+                for (id, name) in &lists {
+                    let count = memberships
+                        .get(id)
+                        .map(|v| v.iter().filter(|f| file_paths.contains_key(*f)).count())
+                        .unwrap_or(0);
+                    let label = format!("{name}  ({count})");
+                    let btn = ui.add(
+                        Button::new(txt(&label, 13., colors.body))
+                            .corner_radius(16)
+                            .fill(colors.tile)
+                            .stroke(Stroke::new(
+                                if dragging_active { 1.5 } else { 1. },
+                                if dragging_active {
+                                    Color32::from_rgba_unmultiplied(230, 25, 36, 150)
+                                } else {
+                                    colors.line
+                                },
+                            )),
+                    );
+                    let drop_hover = dragging_active
+                        && pointer_pos.is_some_and(|pt| btn.rect.expand(4.).contains(pt));
+                    if drop_hover {
+                        ui.painter().rect_stroke(
+                            btn.rect.expand(2.),
+                            18,
+                            Stroke::new(2., ACCENT),
+                            StrokeKind::Outside,
+                        );
+                        drop_target = Some((*id, name.clone()));
+                    }
+                    if btn.clicked() {
+                        self.view = DownloadsView::Lists;
+                        self.selected_list = Some(*id);
+                        self.confirm_delete_list = None;
+                    }
+                    btn.context_menu(|ui| {
+                        ui.set_min_width(150.);
+                        if count > 0 && ui.button("Play list").clicked() {
+                            play_list_id = Some(*id);
+                            ui.close();
+                        }
+                        if ui.button("Rename list").clicked() {
+                            self.view = DownloadsView::Lists;
+                            self.selected_list = Some(*id);
+                            self.renaming_list = Some(*id);
+                            self.rename_draft = name.clone();
+                            ui.close();
+                        }
+                        if ui.button(txt("Delete list", 14., ACCENT)).clicked() {
+                            self.view = DownloadsView::Lists;
+                            self.selected_list = Some(*id);
+                            self.confirm_delete_list = Some(*id);
+                            ui.close();
+                        }
+                    });
+                }
+            });
+            if dragging_active {
+                ui.add_space(4.);
+                ui.label(txt(
+                    "Drop on a list above to add this video (files are not duplicated).",
+                    12.5,
+                    colors.muted,
+                ));
+            }
+            ui.add_space(10.);
+        }
+
+        // Build the ordered list of visible filenames for the active view.
+        let visible_files: Vec<String> = if let Some(list_id) = self.selected_list {
+            memberships
+                .get(&list_id)
+                .map(|v| {
+                    v.iter()
+                        .filter(|f| file_paths.contains_key(*f))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            self.files
+                .iter()
+                .filter_map(|p| Some(p.file_name()?.to_str()?.to_owned()))
+                .collect()
+        };
+
         if let Some(pid) = play_list_id
             && let Some(pl) = make_playlist(pid, 0)
         {
@@ -984,13 +1267,18 @@ impl Downloads {
             });
         }
 
-        // Custom list management header bar (Play all, Rename, Delete).
+        // Custom list management header bar (Back to Lists, Play all, Rename, Delete).
         if let Some(list_id) = self.selected_list
             && let Some((_, list_name)) = lists.iter().find(|(id, _)| *id == list_id)
         {
             card(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
+                    if ui.button("← Lists").clicked() {
+                        self.selected_list = None;
+                        self.renaming_list = None;
+                        self.confirm_delete_list = None;
+                    }
                     if self.renaming_list == Some(list_id) {
                         let enter = ui
                             .add(
