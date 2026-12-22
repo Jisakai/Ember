@@ -919,7 +919,7 @@ impl App {
             });
         }
         if show(
-            "playback speed ambient theater automatic recovery quality audio voice dub language original subtitles captions cc fullscreen client resolver yt-dlp volume prepare miniplayer tray background tab",
+            "playback speed ambient theater automatic recovery quality audio voice dub language original subtitles captions cc fullscreen client resolver yt-dlp volume prepare miniplayer tray background tab always video",
         ) {
             ui.add_space(12.);
             card(ui).show(ui, |ui| {
@@ -928,12 +928,32 @@ impl App {
 ui.checkbox(&mut self.prefs.ambient,"Ambient light around video");
 ui.checkbox(
     &mut self.prefs.miniplayer,
-    "Show in-app miniplayer when leaving a playing video",
+    "Show in-app miniplayer when leaving or closing a playing video tab",
 );
-ui.checkbox(
-    &mut self.prefs.background_audio,
-    "Keep playing audio in background tabs",
-);
+let mut bg_mode = if self.prefs.background_video {
+    2u8
+} else if self.prefs.background_audio {
+    1u8
+} else {
+    0u8
+};
+ui.horizontal_wrapped(|ui| {
+    ui.label("Background tabs");
+    ui.selectable_value(&mut bg_mode, 0, "Stop");
+    ui.selectable_value(&mut bg_mode, 1, "Audio only");
+    ui.selectable_value(&mut bg_mode, 2, "Always play (video & audio)");
+});
+self.prefs.background_audio = bg_mode >= 1;
+self.prefs.background_video = bg_mode == 2;
+ui.label(txt(
+    match bg_mode {
+        2 => "Never pauses video or sound when you switch tabs or hide the miniplayer.",
+        1 => "Keeps playing audio in background tabs while pausing video scaling to save CPU.",
+        _ => "Stops playback when switching tabs unless the miniplayer stays open.",
+    },
+    13.,
+    colors.muted,
+));
 ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,1.75,2.]{ui.selectable_value(&mut self.prefs.speed,speed,format!("{speed}×"));}}).response.on_hover_text("Speed changes audio pitch.");
             ui.add_space(6.);
             ui.horizontal_wrapped(|ui| {
@@ -2131,32 +2151,89 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
         let paused = t.paused;
         let pos = t.pos;
         let len = t.data.duration;
-        let allow_bg_audio = self.prefs.background_audio;
-        let bottom_offset = if !self.extra.queue.is_empty() {
-            -56.
+        let allow_bg = self.prefs.background_audio || self.prefs.background_video;
+        let bg_video = self.prefs.background_video;
+        let glass = self.prefs.backdrop_mode() != "solid";
+        let light = self.prefs.light;
+        let bottom_pad = if !self.extra.queue.is_empty() {
+            56.
         } else {
-            -20.
+            20.
         };
+        let screen = self.ctx.content_rect();
+        let max_w = (screen.width() * 0.58).clamp(300., 560.);
+        let mut card_w = self.prefs.miniplayer_width.clamp(230., max_w);
+        let pad = 8.;
+        let vid_w = card_w - pad * 2.;
+        let vid_h = (vid_w * 9. / 16.).round();
+        let card_h = vid_h + 56.;
+        let min_x = screen.left() + 10.;
+        let min_y = screen.top() + 104.;
+        let max_x = (screen.right() - card_w - 10.).max(min_x);
+        let max_y = (screen.bottom() - card_h - 10.).max(min_y);
+        let default_pos = pos2(
+            (screen.right() - card_w - 20.).clamp(min_x, max_x),
+            (screen.bottom() - card_h - bottom_pad).clamp(min_y, max_y),
+        );
+        let mut cur_pos = self
+            .prefs
+            .miniplayer_pos
+            .map(|[x, y]| pos2(x.clamp(min_x, max_x), y.clamp(min_y, max_y)))
+            .unwrap_or(default_pos);
         let frame = self.frame.clone();
         let mut switch_back = false;
         let mut toggle_pause = false;
         let mut minimize_audio = false;
         let mut close_player = false;
+        let mut reset_layout = false;
+        let mut move_delta = Vec2::ZERO;
+        let mut resize_nw = Vec2::ZERO;
+        let mut resize_se = Vec2::ZERO;
         Area::new(Id::unique("miniplayer"))
-            .anchor(Align2::RIGHT_BOTTOM, [-20., bottom_offset])
+            .fixed_pos(cur_pos)
             .order(Order::Foreground)
             .show(&self.ctx, |ui| {
                 let colors = Palette::for_ui(ui);
-                Frame::NONE
-                    .fill(colors.raised)
-                    .inner_margin(8)
-                    .stroke(Stroke::new(1., colors.line))
+                let fill = if glass {
+                    let [r, g, b, _] = colors.raised.to_srgba_unmultiplied();
+                    Color32::from_rgba_unmultiplied(r, g, b, if light { 232 } else { 222 })
+                } else {
+                    colors.raised
+                };
+                let card_rect = Rect::from_min_size(cur_pos, vec2(card_w, card_h));
+                let shadow_alpha = if light { 24 } else { 72 };
+                ui.painter().rect_filled(
+                    card_rect.expand(4.).translate(vec2(0., 4.)),
+                    15,
+                    Color32::from_black_alpha(shadow_alpha / 2),
+                );
+                ui.painter().rect_filled(
+                    card_rect.expand(1.5).translate(vec2(0., 2.)),
+                    13,
+                    Color32::from_black_alpha(shadow_alpha),
+                );
+                let frame_resp = Frame::NONE
+                    .fill(fill)
+                    .inner_margin(pad as i8)
+                    .stroke(Stroke::new(
+                        1.,
+                        if !paused {
+                            Color32::from_rgba_unmultiplied(
+                                ACCENT.r(),
+                                ACCENT.g(),
+                                ACCENT.b(),
+                                if light { 90 } else { 115 },
+                            )
+                        } else {
+                            colors.line
+                        },
+                    ))
                     .corner_radius(12)
                     .show(ui, |ui| {
-                        ui.set_width(304.);
+                        ui.set_width(vid_w);
                         ui.spacing_mut().item_spacing = vec2(6., 6.);
                         let (vid_r, vid_res) =
-                            ui.allocate_exact_size(vec2(304., 171.), Sense::click());
+                            ui.allocate_exact_size(vec2(vid_w, vid_h), Sense::click_and_drag());
                         ui.painter().rect_filled(vid_r, 8, Color32::BLACK);
                         if let Some(tex) = &frame {
                             cover(ui, tex, vid_r, 8);
@@ -2166,7 +2243,10 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                                 Rect::from_center_size(vid_r.center(), Vec2::splat(26.)),
                             );
                         }
-                        if vid_res.hovered() {
+                        if vid_res.dragged() {
+                            move_delta += vid_res.drag_delta();
+                            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                        } else if vid_res.hovered() {
                             ui.painter()
                                 .rect_filled(vid_r, 8, Color32::from_black_alpha(64));
                             let pill = Rect::from_center_size(vid_r.center(), vec2(126., 28.));
@@ -2197,13 +2277,26 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                             }
                         }
                         rim(ui.painter(), vid_r, 8, vid_res.hovered());
-                        if vid_res
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Return to video")
-                            .clicked()
-                        {
+                        if vid_res.clicked() {
                             switch_back = true;
                         }
+                        vid_res.context_menu(|ui| {
+                            if ui.button("Return to video").clicked() {
+                                switch_back = true;
+                                ui.close();
+                            }
+                            if ui.button("Reset position & size").clicked() {
+                                reset_layout = true;
+                                ui.close();
+                            }
+                            if ui.button("Stop & close").clicked() {
+                                close_player = true;
+                                ui.close();
+                            }
+                        });
+                        vid_res
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Click to return · Drag to move · Right-click to reset");
                         let mini_btn = |ui: &mut Ui, kind: &str, tip: &str| -> bool {
                             let (r, res) = ui.allocate_exact_size(vec2(26., 26.), Sense::click());
                             let p = ui.painter();
@@ -2275,14 +2368,22 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                             ) {
                                 toggle_pause = true;
                             }
-                            let right_buttons = if allow_bg_audio { 3 } else { 2 };
+                            let right_buttons = if allow_bg { 3 } else { 2 };
                             let text_w =
-                                (ui.available_width() - right_buttons as f32 * 30. - 4.).max(60.);
+                                (ui.available_width() - right_buttons as f32 * 30. - 4.).max(52.);
                             let (tr, tres) =
-                                ui.allocate_exact_size(vec2(text_w, 32.), Sense::click());
+                                ui.allocate_exact_size(vec2(text_w, 32.), Sense::click_and_drag());
+                            ui.painter().circle_filled(
+                                pos2(tr.left() + 4., tr.top() + 8.5),
+                                3.,
+                                if paused { colors.muted } else { ACCENT },
+                            );
                             elide(
                                 ui,
-                                Rect::from_min_size(tr.min, vec2(text_w, 17.)),
+                                Rect::from_min_size(
+                                    tr.min + vec2(11., 0.),
+                                    vec2((text_w - 11.).max(20.), 17.),
+                                ),
                                 &title,
                                 med(12.5),
                                 colors.white,
@@ -2299,18 +2400,27 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                                 reg(11.5),
                                 colors.muted,
                             );
-                            if tres
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(&title)
-                                .clicked()
-                            {
+                            if tres.dragged() {
+                                move_delta += tres.drag_delta();
+                                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                            } else if tres.clicked() {
                                 switch_back = true;
                             }
+                            tres.on_hover_cursor(CursorIcon::Grab)
+                                .on_hover_text("Click to return · Drag to move");
                             if mini_btn(ui, "expand", "Return to video tab") {
                                 switch_back = true;
                             }
-                            if allow_bg_audio
-                                && mini_btn(ui, "minimize", "Hide miniplayer (keep playing audio)")
+                            if allow_bg
+                                && mini_btn(
+                                    ui,
+                                    "minimize",
+                                    if bg_video {
+                                        "Hide miniplayer (keep playing in background)"
+                                    } else {
+                                        "Hide miniplayer (keep playing audio)"
+                                    },
+                                )
                             {
                                 minimize_audio = true;
                             }
@@ -2318,8 +2428,94 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                                 close_player = true;
                             }
                         });
-                    });
+                    })
+                    .response;
+                let outer = frame_resp.rect;
+                rim(ui.painter(), outer, 12, frame_resp.hovered());
+                // Top-left & bottom-right corner resize handles so the miniplayer can be
+                // resized cleanly whether docked bottom-right or dragged elsewhere.
+                let nw_rect = Rect::from_min_size(outer.left_top(), vec2(20., 20.));
+                let nw_res =
+                    ui.interact(nw_rect, Id::unique("miniplayer-resize-nw"), Sense::drag());
+                if nw_res.hovered() || nw_res.dragged() {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
+                }
+                if nw_res.dragged() {
+                    resize_nw += nw_res.drag_delta();
+                }
+                let nw_ink = if nw_res.hovered() || nw_res.dragged() {
+                    ACCENT
+                } else {
+                    colors.muted.gamma_multiply(0.75)
+                };
+                for offset in [4., 8.] {
+                    ui.painter().line_segment(
+                        [
+                            outer.left_top() + vec2(offset, 12.),
+                            outer.left_top() + vec2(12., offset),
+                        ],
+                        Stroke::new(1.5, nw_ink),
+                    );
+                }
+                nw_res.on_hover_text("Drag to resize miniplayer");
+                let se_rect =
+                    Rect::from_min_size(outer.right_bottom() - vec2(18., 18.), vec2(18., 18.));
+                let se_res =
+                    ui.interact(se_rect, Id::unique("miniplayer-resize-se"), Sense::drag());
+                if se_res.hovered() || se_res.dragged() {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
+                }
+                if se_res.dragged() {
+                    resize_se += se_res.drag_delta();
+                }
+                if se_res.hovered() || se_res.dragged() {
+                    for offset in [4., 8.] {
+                        ui.painter().line_segment(
+                            [
+                                outer.right_bottom() - vec2(offset, 12.),
+                                outer.right_bottom() - vec2(12., offset),
+                            ],
+                            Stroke::new(1.5, ACCENT),
+                        );
+                    }
+                }
+                se_res.on_hover_text("Drag to resize miniplayer");
             });
+        if reset_layout {
+            self.prefs.miniplayer_width = 320.;
+            self.prefs.miniplayer_pos = None;
+        } else if resize_nw != Vec2::ZERO {
+            let delta = if resize_nw.x.abs() >= resize_nw.y.abs() {
+                -resize_nw.x
+            } else {
+                -resize_nw.y * 16. / 9.
+            };
+            let new_w = (card_w + delta).clamp(230., max_w);
+            let actual_dw = new_w - card_w;
+            let actual_dh = (actual_dw * 9. / 16.).round();
+            card_w = new_w;
+            let new_h = ((card_w - pad * 2.) * 9. / 16.).round() + 56.;
+            let max_x = (screen.right() - card_w - 10.).max(min_x);
+            let max_y = (screen.bottom() - new_h - 10.).max(min_y);
+            cur_pos.x = (cur_pos.x - actual_dw).clamp(min_x, max_x);
+            cur_pos.y = (cur_pos.y - actual_dh).clamp(min_y, max_y);
+            self.prefs.miniplayer_width = card_w;
+            if self.prefs.miniplayer_pos.is_some() {
+                self.prefs.miniplayer_pos = Some([cur_pos.x, cur_pos.y]);
+            }
+        } else if resize_se != Vec2::ZERO {
+            let delta = if resize_se.x.abs() >= resize_se.y.abs() {
+                resize_se.x
+            } else {
+                resize_se.y * 16. / 9.
+            };
+            card_w = (card_w + delta).clamp(230., max_w);
+            self.prefs.miniplayer_width = card_w;
+        } else if move_delta != Vec2::ZERO {
+            cur_pos.x = (cur_pos.x + move_delta.x).clamp(min_x, max_x);
+            cur_pos.y = (cur_pos.y + move_delta.y).clamp(min_y, max_y);
+            self.prefs.miniplayer_pos = Some([cur_pos.x, cur_pos.y]);
+        }
         if switch_back {
             self.switch(p_idx);
         } else if toggle_pause {
@@ -3240,9 +3436,9 @@ mod tests {
         assert!(
             set_out.shapes.iter().any(|s| matches!(
                 &s.shape,
-                Shape::Text(t) if t.galley.text().contains("Keep playing audio in background tabs")
+                Shape::Text(t) if t.galley.text().contains("Always play (video & audio)")
             )),
-            "missing background audio setting checkbox"
+            "missing always-play background setting"
         );
         app.extra.filter.clear();
         app.current().offline_playlist = None;
