@@ -294,6 +294,9 @@ impl App {
                                 }
                                 hit.clone().on_hover_text(t.title());
                                 let active = i == self.active;
+                                let bg_owner = !active
+                                    && self.player.is_some()
+                                    && self.player_tab_id == Some(t.id);
                                 if active || hit.hovered() || x.hovered() {
                                     ui.painter().rect_filled(
                                         r,
@@ -308,10 +311,38 @@ impl App {
                                 if active {
                                     rim(ui.painter(), r, 8, true)
                                 }
+                                let title_left = if bg_owner { 26. } else { 13. };
+                                if bg_owner {
+                                    let c = pos2(r.left() + 14., r.center().y);
+                                    let p = ui.painter();
+                                    if !t.paused {
+                                        for (dx, h) in [(-3.5, 6.), (0., 11.), (3.5, 8.)] {
+                                            p.rect_filled(
+                                                Rect::from_center_size(
+                                                    c + vec2(dx, 0.),
+                                                    vec2(2.2, h),
+                                                ),
+                                                1,
+                                                ACCENT,
+                                            );
+                                        }
+                                    } else {
+                                        for dx in [-2.2, 2.2] {
+                                            p.rect_filled(
+                                                Rect::from_center_size(
+                                                    c + vec2(dx, 0.),
+                                                    vec2(2.2, 8.),
+                                                ),
+                                                1,
+                                                colors.muted,
+                                            );
+                                        }
+                                    }
+                                }
                                 elide(
                                     ui,
                                     Rect::from_min_max(
-                                        r.min + vec2(13., 0.),
+                                        r.min + vec2(title_left, 0.),
                                         r.max - vec2(34., 0.),
                                     ),
                                     t.title(),
@@ -888,13 +919,21 @@ impl App {
             });
         }
         if show(
-            "playback speed ambient theater automatic recovery quality audio voice dub language original subtitles captions cc fullscreen client resolver yt-dlp volume prepare",
+            "playback speed ambient theater automatic recovery quality audio voice dub language original subtitles captions cc fullscreen client resolver yt-dlp volume prepare miniplayer tray background tab",
         ) {
             ui.add_space(12.);
             card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             cap(ui, "PLAYBACK");
 ui.checkbox(&mut self.prefs.ambient,"Ambient light around video");
+ui.checkbox(
+    &mut self.prefs.miniplayer,
+    "Show in-app miniplayer when leaving a playing video",
+);
+ui.checkbox(
+    &mut self.prefs.background_audio,
+    "Keep playing audio in background tabs",
+);
 ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,1.75,2.]{ui.selectable_value(&mut self.prefs.speed,speed,format!("{speed}×"));}}).response.on_hover_text("Speed changes audio pitch.");
             ui.add_space(6.);
             ui.horizontal_wrapped(|ui| {
@@ -1520,7 +1559,10 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
         }
         self.current().pos =
             (self.tab().pos + delta).clamp(0., (self.tab().data.duration - 0.25).max(0.));
-        self.player = None;
+        if self.active_owns_player() {
+            self.player = None;
+            self.player_tab_id = None;
+        }
         self.waiting_for_frame = true;
         let delay = Duration::from_millis(95);
         self.extra.skip_deadline = Some(Instant::now() + delay);
@@ -1535,7 +1577,10 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
         if self.tab().busy {
             return;
         }
-        self.player = None;
+        if self.active_owns_player() {
+            self.player = None;
+            self.player_tab_id = None;
+        }
         self.start_seek()
     }
     fn play_pause(&mut self) {
@@ -1544,6 +1589,13 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
         }
         if self.tab().pos >= self.tab().data.duration {
             self.current().pos = 0.
+        }
+        if !self.active_owns_player() {
+            self.current().paused = false;
+            if !self.tab().busy {
+                self.start();
+            }
+            return;
         }
         self.current().paused = !self.tab().paused;
         if self.player.is_none() && !self.tab().busy {
@@ -1778,9 +1830,11 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                 self.prefs.volume = (self.prefs.volume + dy / 600.).clamp(0., 1.);
             }
         }
+        let owns_player = self.active_owns_player();
         if self.prefs.ambient
             && !self.full
             && !self.extra.pip
+            && owns_player
             && let Some(tex) = &self.extra.ambient
         {
             for n in 1..=6 {
@@ -1793,7 +1847,7 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
         let edge_to_edge = self.full || self.extra.pip;
         ui.painter()
             .rect_filled(r, if edge_to_edge { 0 } else { 10 }, Color32::BLACK);
-        if let Some(t) = &self.frame {
+        if owns_player && let Some(t) = &self.frame {
             let size = t.resolution_vec2();
             let rect = Rect::from_center_size(r.center(), size * (w / size.x).min(h / size.y));
             Image::from_texture(t).paint_at(ui, rect);
@@ -1804,7 +1858,7 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                     .color(WHITE)
                     .paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(32.)));
             }
-        } else if self.tab().busy || self.player.is_some() {
+        } else if self.tab().busy || owns_player {
             if self.tab().pos > 0. {
                 let pos = self.tab().pos;
                 if let Some(board) = &self.tab().data.storyboard {
@@ -2069,6 +2123,213 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
             self.pagination(ui);
         }
     }
+    fn miniplayer(&mut self, p_idx: usize) {
+        let Some(t) = self.tabs.get(p_idx) else {
+            return;
+        };
+        let title = t.title().to_owned();
+        let paused = t.paused;
+        let pos = t.pos;
+        let len = t.data.duration;
+        let allow_bg_audio = self.prefs.background_audio;
+        let bottom_offset = if !self.extra.queue.is_empty() {
+            -56.
+        } else {
+            -20.
+        };
+        let frame = self.frame.clone();
+        let mut switch_back = false;
+        let mut toggle_pause = false;
+        let mut minimize_audio = false;
+        let mut close_player = false;
+        Area::new(Id::unique("miniplayer"))
+            .anchor(Align2::RIGHT_BOTTOM, [-20., bottom_offset])
+            .order(Order::Foreground)
+            .show(&self.ctx, |ui| {
+                let colors = Palette::for_ui(ui);
+                Frame::NONE
+                    .fill(colors.raised)
+                    .inner_margin(8)
+                    .stroke(Stroke::new(1., colors.line))
+                    .corner_radius(12)
+                    .show(ui, |ui| {
+                        ui.set_width(304.);
+                        ui.spacing_mut().item_spacing = vec2(6., 6.);
+                        let (vid_r, vid_res) =
+                            ui.allocate_exact_size(vec2(304., 171.), Sense::click());
+                        ui.painter().rect_filled(vid_r, 8, Color32::BLACK);
+                        if let Some(tex) = &frame {
+                            cover(ui, tex, vid_r, 8);
+                        } else {
+                            Spinner::new().color(ACCENT).paint_at(
+                                ui,
+                                Rect::from_center_size(vid_r.center(), Vec2::splat(26.)),
+                            );
+                        }
+                        if vid_res.hovered() {
+                            ui.painter()
+                                .rect_filled(vid_r, 8, Color32::from_black_alpha(64));
+                            let pill = Rect::from_center_size(vid_r.center(), vec2(126., 28.));
+                            ui.painter()
+                                .rect_filled(pill, 14, Color32::from_black_alpha(196));
+                            ui.painter().text(
+                                pill.center(),
+                                Align2::CENTER_CENTER,
+                                "Return to video",
+                                med(12.5),
+                                WHITE,
+                            );
+                        }
+                        if len > 0. {
+                            let track = Rect::from_min_size(
+                                vid_r.left_bottom() + vec2(6., -5.),
+                                vec2(vid_r.width() - 12., 3.),
+                            );
+                            let frac = (pos / len).clamp(0., 1.) as f32;
+                            ui.painter()
+                                .rect_filled(track, 2, Color32::from_black_alpha(165));
+                            if frac > 0. {
+                                ui.painter().rect_filled(
+                                    track.with_max_x(track.left() + track.width() * frac),
+                                    2,
+                                    ACCENT,
+                                );
+                            }
+                        }
+                        rim(ui.painter(), vid_r, 8, vid_res.hovered());
+                        if vid_res
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Return to video")
+                            .clicked()
+                        {
+                            switch_back = true;
+                        }
+                        let mini_btn = |ui: &mut Ui, kind: &str, tip: &str| -> bool {
+                            let (r, res) = ui.allocate_exact_size(vec2(26., 26.), Sense::click());
+                            let p = ui.painter();
+                            let c = r.center();
+                            if res.hovered() || res.is_pointer_button_down_on() {
+                                p.circle_filled(
+                                    c,
+                                    13.,
+                                    if res.is_pointer_button_down_on() {
+                                        colors.active
+                                    } else {
+                                        colors.hover
+                                    },
+                                );
+                            }
+                            let ink = if res.hovered() {
+                                colors.white
+                            } else {
+                                colors.body
+                            };
+                            let s = Stroke::new(1.6, ink);
+                            match kind {
+                                "play" => {
+                                    p.add(Shape::convex_polygon(
+                                        vec![
+                                            c + vec2(-3.5, -6.),
+                                            c + vec2(6., 0.),
+                                            c + vec2(-3.5, 6.),
+                                        ],
+                                        ink,
+                                        Stroke::NONE,
+                                    ));
+                                }
+                                "pause" => {
+                                    for dx in [-3., 3.] {
+                                        p.rect_filled(
+                                            Rect::from_center_size(
+                                                c + vec2(dx, 0.),
+                                                vec2(3.2, 12.),
+                                            ),
+                                            1,
+                                            ink,
+                                        );
+                                    }
+                                }
+                                "expand" => {
+                                    p.line_segment([c + vec2(-4.5, 4.5), c + vec2(4.5, -4.5)], s);
+                                    p.line_segment([c + vec2(-0.5, -4.5), c + vec2(4.5, -4.5)], s);
+                                    p.line_segment([c + vec2(4.5, -4.5), c + vec2(4.5, 0.5)], s);
+                                }
+                                "minimize" => {
+                                    p.line_segment([c + vec2(-5., 2.), c + vec2(5., 2.)], s);
+                                }
+                                _ => {
+                                    p.line_segment([c + vec2(-4.5, -4.5), c + vec2(4.5, 4.5)], s);
+                                    p.line_segment([c + vec2(4.5, -4.5), c + vec2(-4.5, 4.5)], s);
+                                }
+                            }
+                            res.on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(tip)
+                                .clicked()
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.;
+                            if mini_btn(
+                                ui,
+                                if paused { "play" } else { "pause" },
+                                if paused { "Play" } else { "Pause" },
+                            ) {
+                                toggle_pause = true;
+                            }
+                            let right_buttons = if allow_bg_audio { 3 } else { 2 };
+                            let text_w =
+                                (ui.available_width() - right_buttons as f32 * 30. - 4.).max(60.);
+                            let (tr, tres) =
+                                ui.allocate_exact_size(vec2(text_w, 32.), Sense::click());
+                            elide(
+                                ui,
+                                Rect::from_min_size(tr.min, vec2(text_w, 17.)),
+                                &title,
+                                med(12.5),
+                                colors.white,
+                            );
+                            let clock = if len > 0. {
+                                format!("{} / {}", time(pos), time(len))
+                            } else {
+                                time(pos)
+                            };
+                            elide(
+                                ui,
+                                Rect::from_min_size(tr.min + vec2(0., 17.), vec2(text_w, 15.)),
+                                &clock,
+                                reg(11.5),
+                                colors.muted,
+                            );
+                            if tres
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(&title)
+                                .clicked()
+                            {
+                                switch_back = true;
+                            }
+                            if mini_btn(ui, "expand", "Return to video tab") {
+                                switch_back = true;
+                            }
+                            if allow_bg_audio
+                                && mini_btn(ui, "minimize", "Hide miniplayer (keep playing audio)")
+                            {
+                                minimize_audio = true;
+                            }
+                            if mini_btn(ui, "close", "Stop & close miniplayer") {
+                                close_player = true;
+                            }
+                        });
+                    });
+            });
+        if switch_back {
+            self.switch(p_idx);
+        } else if toggle_pause {
+            self.toggle_player_pause();
+        } else if minimize_audio {
+            self.miniplayer_dismissed = true;
+        } else if close_player {
+            self.stop_player();
+        }
+    }
 }
 impl eframe::App for App {
     fn clear_color(&self, _: &Visuals) -> [f32; 4] {
@@ -2226,6 +2487,16 @@ impl App {
             });
         if self.extra.pip {
             self.floating_video();
+        }
+        if !self.full
+            && !self.extra.pip
+            && self.prefs.miniplayer
+            && !self.miniplayer_dismissed
+            && self.player.is_some()
+            && let Some(p_idx) = self.player_tab_index()
+            && p_idx != self.active
+        {
+            self.miniplayer(p_idx);
         }
         let mut undo = false;
         let mut trigger_update = false;
@@ -2949,6 +3220,31 @@ mod tests {
             )),
             "missing Download playlist offline button"
         );
+        // Verify Playback Settings expose miniplayer and background-tab audio toggles.
+        app.current().page = Page::Settings;
+        app.extra.filter = "miniplayer".into();
+        let set_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+                ..Default::default()
+            },
+            |ui| app.draw(ui),
+        );
+        assert!(
+            set_out.shapes.iter().any(|s| matches!(
+                &s.shape,
+                Shape::Text(t) if t.galley.text().contains("Show in-app miniplayer")
+            )),
+            "missing miniplayer setting checkbox"
+        );
+        assert!(
+            set_out.shapes.iter().any(|s| matches!(
+                &s.shape,
+                Shape::Text(t) if t.galley.text().contains("Keep playing audio in background tabs")
+            )),
+            "missing background audio setting checkbox"
+        );
+        app.extra.filter.clear();
         app.current().offline_playlist = None;
         app.current().data.streams = None;
         app.current().data.subtitles.clear();

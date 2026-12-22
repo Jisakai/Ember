@@ -314,7 +314,7 @@ fn excluded(v: &V) -> bool {
             "url" | "canonicalBaseUrl" => x
                 .as_str()
                 .is_some_and(|t| t.contains("/shorts/") || t.starts_with("/live/")),
-            "style" | "badgeStyle" | "label" | "text" | "iconType" => matches!(
+            "style" | "badgeStyle" | "label" | "text" | "iconType" | "iconName" => matches!(
                 x.as_str(),
                 Some(
                     "LIVE"
@@ -323,6 +323,12 @@ fn excluded(v: &V) -> bool {
                         | "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"
                         | "SHORTS"
                         | "YOUTUBE_SHORTS_FILL"
+                        | "BADGE_STYLE_TYPE_MEMBERS_ONLY"
+                        | "BADGE_STYLE_TYPE_YPC"
+                        | "SPONSORSHIP_STAR"
+                        | "Members only"
+                        | "Members first"
+                        | "Üyelere özel"
                 )
             ),
             _ => excluded(x),
@@ -1414,7 +1420,7 @@ mod tests {
     fn excludes() {
         let mut d = Data::default();
         collect(
-            &json!([{"videoRenderer":{"videoId":"a","title":"A","navigationEndpoint":{"reelWatchEndpoint":{}}}},{"videoRenderer":{"videoId":"b","title":"B","badges":[{"style":"BADGE_STYLE_TYPE_LIVE_NOW"}]}},{"videoRenderer":{"videoId":"c","title":"C"}},{"videoRenderer":{"videoId":"d","title":"D","url":"/shorts/example"}}]),
+            &json!([{"videoRenderer":{"videoId":"a","title":"A","navigationEndpoint":{"reelWatchEndpoint":{}}}},{"videoRenderer":{"videoId":"b","title":"B","badges":[{"style":"BADGE_STYLE_TYPE_LIVE_NOW"}]}},{"videoRenderer":{"videoId":"c","title":"C"}},{"videoRenderer":{"videoId":"d","title":"D","url":"/shorts/example"}},{"videoRenderer":{"videoId":"e","title":"Members Video","badges":[{"metadataBadgeRenderer":{"style":"BADGE_STYLE_TYPE_MEMBERS_ONLY","label":"Members only"}}]}},{"videoRenderer":{"videoId":"f","title":"Sponsor Video","badges":[{"iconType":"SPONSORSHIP_STAR"}]}}]),
             &mut d,
             &mut HashSet::new(),
         );
@@ -1565,6 +1571,81 @@ pub fn home(profile: crate::store::Profile, topics: Vec<String>) -> Result<Data>
     })
 }
 
+/// Fast incremental batch for Discover infinite scroll: runs at most 3 requests
+/// in a single parallel wave (~0.6–1.0s) instead of re-fetching all 10+ Home pools.
+pub fn home_more(
+    profile: crate::store::Profile,
+    topics: Vec<String>,
+    extra_seeds: Vec<String>,
+) -> Result<Data> {
+    let mut pools: [Vec<Item>; 4] = Default::default();
+    let seeds: Vec<String> = extra_seeds
+        .into_iter()
+        .chain(profile.seeds.iter().cloned())
+        .filter(|id| id.len() == 11)
+        .take(if topics.is_empty() { 3 } else { 1 })
+        .collect();
+    let chosen_topics: Vec<String> = topics.into_iter().take(2).collect();
+    if seeds.is_empty() && chosen_topics.is_empty() {
+        return feed(
+            &Page::Search(
+                "trending videos".into(),
+                Filters {
+                    kind: 1,
+                    date: 3,
+                    ..Default::default()
+                },
+            ),
+            "",
+        );
+    }
+    std::thread::scope(|scope| {
+        let mut seed_tasks = Vec::new();
+        for id in &seeds {
+            seed_tasks.push(scope.spawn(move || related(id).map(|d| d.items).unwrap_or_default()));
+        }
+        let mut topic_tasks = Vec::new();
+        for q in &chosen_topics {
+            topic_tasks.push(scope.spawn(move || {
+                feed(
+                    &Page::Search(
+                        q.clone(),
+                        Filters {
+                            kind: 1,
+                            ..Default::default()
+                        },
+                    ),
+                    "",
+                )
+                .map(|d| d.items)
+                .unwrap_or_default()
+            }));
+        }
+        let mut idx = 0usize;
+        for task in seed_tasks {
+            if idx < pools.len()
+                && let Ok(list) = task.join()
+            {
+                pools[idx] = list;
+                idx += 1;
+            }
+        }
+        for task in topic_tasks {
+            if idx < pools.len()
+                && let Ok(list) = task.join()
+            {
+                pools[idx] = list;
+                idx += 1;
+            }
+        }
+    });
+    let items = mix_weighted(pools, &profile, &[]);
+    Ok(Data {
+        items,
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 fn mix<const N: usize>(pools: [Vec<Item>; N], profile: &crate::store::Profile) -> Vec<Item> {
     mix_weighted(pools, profile, &[])
@@ -1588,6 +1669,7 @@ fn mix_weighted<const N: usize>(
             } {
                 for item in source.by_ref() {
                     if item.is_channel
+                        || item.is_playlist
                         || profile.watched.contains_key(&item.id)
                         || !seen.insert(item.id.clone())
                     {

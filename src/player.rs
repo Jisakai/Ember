@@ -32,6 +32,7 @@ struct Shared {
     state: Mutex<State>,
     clock_tick: std::sync::Condvar,
     read_failed: AtomicBool,
+    video_hidden: AtomicBool,
     stop: AtomicBool,
     ctx: egui::Context,
 }
@@ -61,6 +62,7 @@ impl Player {
     ) -> Self {
         let shared = Arc::new(Shared {
             read_failed: AtomicBool::new(false),
+            video_hidden: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             clock_tick: std::sync::Condvar::new(),
             ctx: ctx.clone(),
@@ -101,6 +103,12 @@ impl Player {
     }
     pub fn read_failed(&self) -> bool {
         self.0.read_failed.load(Relaxed)
+    }
+    pub fn set_video_hidden(&self, hidden: bool) {
+        let prev = self.0.video_hidden.swap(hidden, Relaxed);
+        if prev && !hidden {
+            self.0.clock_tick.notify_all();
+        }
     }
     #[cfg(test)]
     pub fn poll(
@@ -564,8 +572,35 @@ fn decode(
                 let clock = {
                     let mut state = sh.state.lock().unwrap();
                     state.video_horizon = state.video_horizon.max(pts);
+                    if sh.video_hidden.load(Relaxed) {
+                        state.ready = true;
+                    }
                     state.clock
                 };
+                if sh.video_hidden.load(Relaxed) {
+                    // Audio-only background tab mode: pace decoded timestamps against
+                    // the audio clock and skip expensive swscale/RGBA frame conversion.
+                    let mut st = sh.state.lock().unwrap();
+                    while sh.video_hidden.load(Relaxed)
+                        && (st.paused || pts > st.clock + 0.05)
+                        && !st.finished
+                        && !sh.stop.load(Relaxed)
+                    {
+                        st = sh
+                            .clock_tick
+                            .wait_timeout(st, Duration::from_millis(40))
+                            .unwrap()
+                            .0;
+                    }
+                    if st.finished || sh.stop.load(Relaxed) {
+                        return Ok(());
+                    }
+                    if sh.video_hidden.load(Relaxed) {
+                        first = false;
+                        dropped = 0;
+                        continue;
+                    }
+                }
                 // Convert before the deadline, then present against the audio clock.
                 if !first && dropped < 2 && pts + 0.09 < clock {
                     dropped += 1;

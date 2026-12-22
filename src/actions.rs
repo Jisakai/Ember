@@ -293,17 +293,25 @@ impl App {
                 }
             }
         }
-        if self.player.is_some() {
+        if let Some(p_idx) = self.player_tab_index()
+            && self.player.is_some()
+        {
             if self.extra.media.is_none() && !self.extra.media_failed {
                 self.extra.media = crate::media::Session::new(self.ctx.clone()).ok();
                 self.extra.media_failed = self.extra.media.is_none();
             }
-            let t = &self.tabs[self.active];
-            if let Some(m) = &mut self.extra.media
-                && let Ok(Some(paused)) = m.poll(t.title(), t.paused)
-                && paused != t.paused
-            {
-                self.play_pause();
+            let media_toggle = if let Some(m) = &mut self.extra.media {
+                let t = &self.tabs[p_idx];
+                matches!(m.poll(t.title(), t.paused), Ok(Some(paused)) if paused != t.paused)
+            } else {
+                false
+            };
+            if media_toggle {
+                if p_idx == self.active {
+                    self.play_pause();
+                } else {
+                    self.toggle_player_pause();
+                }
             }
         } else {
             self.extra.media = None;

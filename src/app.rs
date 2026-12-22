@@ -148,6 +148,8 @@ pub struct App {
     pub(crate) pending: HashSet<(u64, String)>,
     pub(crate) textures: VecDeque<(u64, String, Option<TextureHandle>)>,
     pub player: Option<Player>,
+    pub player_tab_id: Option<u64>,
+    pub miniplayer_dismissed: bool,
     pub frame: Option<TextureHandle>,
     pub wallpaper: Option<TextureHandle>,
     pub wallpaper_rx: Option<Receiver<ColorImage>>,
@@ -197,6 +199,8 @@ impl App {
             pending: Default::default(),
             textures: Default::default(),
             player: None,
+            player_tab_id: None,
+            miniplayer_dismissed: false,
             frame: None,
             wallpaper: None,
             wallpaper_rx: None,
@@ -234,6 +238,40 @@ impl App {
     }
     pub fn current(&mut self) -> &mut Tab {
         &mut self.tabs[self.active]
+    }
+    pub fn player_tab_index(&self) -> Option<usize> {
+        let pid = self.player_tab_id?;
+        self.tabs.iter().position(|t| t.id == pid)
+    }
+    pub fn active_owns_player(&self) -> bool {
+        self.player.is_some() && self.player_tab_id == Some(self.tab().id)
+    }
+    pub fn toggle_player_pause(&mut self) {
+        if let Some(p_idx) = self.player_tab_index() {
+            let t = &mut self.tabs[p_idx];
+            if t.pos >= t.data.duration && t.data.duration > 0. {
+                t.pos = 0.;
+            }
+            t.paused = !t.paused;
+        }
+    }
+    pub fn stop_player(&mut self) {
+        if self.extra.pip {
+            self.toggle_pip();
+        }
+        if self.full {
+            self.toggle_full();
+        }
+        if let Some(p_idx) = self.player_tab_index() {
+            self.record_tab(p_idx);
+            self.tabs[p_idx].paused = true;
+        }
+        self.extra.ambient = None;
+        self.player = None;
+        self.player_tab_id = None;
+        self.frame = None;
+        self.waiting_for_frame = false;
+        self.miniplayer_dismissed = false;
     }
     pub fn notify(&mut self, msg: impl Into<String>) {
         self.extra.undo = None;
@@ -316,7 +354,12 @@ impl App {
         });
     }
     pub fn record(&mut self) {
-        let t = self.tab();
+        self.record_tab(self.active);
+    }
+    pub fn record_tab(&mut self, idx: usize) {
+        let Some(t) = self.tabs.get(idx) else {
+            return;
+        };
         if self.prefs.remember
             && !t.suppress_record
             && let Some(i) = &t.data.video
@@ -341,7 +384,7 @@ impl App {
                 && let Some(s) = replacement
                 && self.db.save_resume(&i.id, s).is_ok()
             {
-                self.current().saved_resume = true;
+                self.tabs[idx].saved_resume = true;
             }
             self.check(result);
         }
@@ -358,16 +401,20 @@ impl App {
         }
         self.extra.click = None;
         self.extra.skip_deadline = None;
-        self.extra.ambient = None;
-        self.record();
-        self.player = None;
-        self.frame = None;
-        self.waiting_for_frame = false;
         self.seeking = None;
         self.save_menu = false;
         self.confirm_clear = false;
         if self.full {
             self.toggle_full()
+        }
+        if self.active_owns_player() || self.player_tab_id.is_none() {
+            self.extra.ambient = None;
+            self.record();
+            self.player = None;
+            self.player_tab_id = None;
+            self.frame = None;
+            self.waiting_for_frame = false;
+            self.miniplayer_dismissed = false;
         }
         self.current().paused = true;
     }
@@ -472,12 +519,16 @@ impl App {
     }
     pub fn set_quality(&mut self, resolution: Option<u32>) {
         let cap = resolution.unwrap_or(self.prefs.quality);
+        let owns = self.active_owns_player();
         let t = self.current();
         t.resolution = resolution;
         if t.data.streams.as_mut().is_some_and(|s| s.select(cap)) {
             t.data.error.clear();
             t.saved_resume = false;
-            self.player = None;
+            if owns {
+                self.player = None;
+                self.player_tab_id = None;
+            }
             self.seeking = None;
             self.start_seek();
         }
@@ -493,7 +544,19 @@ impl App {
     }
     pub fn start(&mut self) {
         self.extra.skip_deadline = None;
-        self.waiting_for_frame = self.tab().data.streams.is_some();
+        if self.tab().data.streams.is_none() {
+            self.waiting_for_frame = false;
+            return;
+        }
+        if let Some(old) = self.player_tab_index()
+            && old != self.active
+        {
+            self.record_tab(old);
+            self.tabs[old].paused = true;
+            self.frame = None;
+            self.extra.ambient = None;
+        }
+        self.waiting_for_frame = true;
         let t = self.tab();
         if let Some(streams) = &t.data.streams {
             self.player = Some(Player::start(
@@ -504,6 +567,8 @@ impl App {
                 t.paused,
                 t.data.duration,
             ));
+            self.player_tab_id = Some(t.id);
+            self.miniplayer_dismissed = false;
             self.last_save = Instant::now();
         }
     }
@@ -511,8 +576,29 @@ impl App {
         if n == self.active {
             return;
         }
-        self.stop();
+        let keep_playing = self.active_owns_player()
+            && !self.tab().paused
+            && (self.prefs.background_audio || self.prefs.miniplayer);
+        if keep_playing {
+            if self.extra.pip {
+                self.toggle_pip();
+            }
+            if self.full {
+                self.toggle_full();
+            }
+            self.extra.click = None;
+            self.extra.skip_deadline = None;
+            self.seeking = None;
+            self.save_menu = false;
+            self.confirm_clear = false;
+            self.record();
+        } else {
+            self.stop();
+        }
         self.active = n;
+        if self.active_owns_player() {
+            self.miniplayer_dismissed = false;
+        }
         if self.tab().deferred {
             self.load(self.tab().page.clone());
             return;
@@ -543,12 +629,17 @@ impl App {
             self.load(Page::Home);
             return;
         }
-        if n == self.active {
-            self.stop()
+        if self.player_tab_id == Some(id) {
+            self.stop_player();
+        } else if n == self.active {
+            self.stop();
         }
         self.tabs.remove(n);
         if n < self.active || self.active == self.tabs.len() {
             self.active -= 1
+        }
+        if self.active_owns_player() {
+            self.miniplayer_dismissed = false;
         }
         if self.tab().deferred {
             self.load(self.tab().page.clone());
@@ -576,9 +667,10 @@ impl App {
             self.open(p, true);
             return;
         }
-        if self.prefs.sidebar_new_tab
-            && matches!(self.tab().page, Page::Watch(_) | Page::Offline(_))
-        {
+        let keep_watch_tab = matches!(self.tab().page, Page::Watch(_) | Page::Offline(_))
+            && (self.prefs.sidebar_new_tab
+                || (self.prefs.miniplayer && self.active_owns_player() && !self.tab().paused));
+        if keep_watch_tab {
             if let Some(idx) = self
                 .tabs
                 .iter()
@@ -936,15 +1028,37 @@ impl App {
                 profile.watched.clear();
             }
             profile.boosted = self.prefs.boosted.clone();
-            let topics = self.prefs.topics(self.topic_offset);
+            let offset = self.topic_offset;
+            let topics = self.prefs.topics(offset);
             self.topic_offset = self.topic_offset.wrapping_add(1);
-            self.request(Job::More, move || api::home(profile, topics))
+            let mut extra_seeds = Vec::new();
+            let items = &self.tab().data.items;
+            if !items.is_empty() {
+                let step = (items.len() / 3).max(1);
+                for k in 0..3 {
+                    let idx = (offset * 3 + k * step) % items.len();
+                    let item = &items[idx];
+                    if !item.is_channel
+                        && !item.is_playlist
+                        && item.id.len() == 11
+                        && !extra_seeds.contains(&item.id)
+                    {
+                        extra_seeds.push(item.id.clone());
+                    }
+                }
+            }
+            self.request(Job::More, move || {
+                api::home_more(profile, topics, extra_seeds)
+            })
         } else {
             self.request(Job::More, move || api::feed(&p, &token))
         }
     }
     pub fn resolve_once(&mut self) {
-        self.player = None;
+        if self.active_owns_player() {
+            self.player = None;
+            self.player_tab_id = None;
+        }
         let default_quality = self.prefs.quality;
         let t = self.current();
         if !t.data.error.is_empty() {
@@ -1021,7 +1135,9 @@ impl App {
     }
 
     fn sync_keep_awake(&mut self) {
-        let want_awake = self.player.is_some() && !self.tab().paused;
+        let want_awake = self
+            .player_tab_index()
+            .is_some_and(|i| self.player.is_some() && !self.tabs[i].paused);
         if want_awake != self.keep_awake {
             self.keep_awake = want_awake;
             set_keep_awake(want_awake);
@@ -1294,7 +1410,7 @@ impl App {
             }
         }
         if self.prefs.fallback
-            && self.player.is_some()
+            && self.active_owns_player()
             && !self.tab().checked_range
             && !self.tab().paused
             && self.tab().data.duration > 15.
@@ -1317,6 +1433,7 @@ impl App {
             });
         }
         if self.prefs.fallback
+            && self.active_owns_player()
             && self.player.as_ref().is_some_and(Player::read_failed)
             && self
                 .tab()
@@ -1329,14 +1446,36 @@ impl App {
             self.current().recovery_attempted = true;
             self.prepare_recovery();
         }
-        if let Some(player) = &self.player {
-            let (pos, len, im, err, done) =
-                player.poll_speed(self.tab().paused, self.prefs.volume, self.prefs.speed);
-            self.current().pos = pos;
-            self.current().data.duration = len;
+        if self.player.is_some() {
+            let Some(p_idx) = self.player_tab_index() else {
+                self.player = None;
+                self.player_tab_id = None;
+                self.frame = None;
+                self.waiting_for_frame = false;
+                self.sync_keep_awake();
+                return;
+            };
+            let is_active = p_idx == self.active;
+            if !is_active
+                && !self.prefs.background_audio
+                && (!self.prefs.miniplayer || self.miniplayer_dismissed)
+            {
+                self.stop_player();
+                self.sync_keep_awake();
+                return;
+            }
+            let show_mini = !is_active && self.prefs.miniplayer && !self.miniplayer_dismissed;
+            let (pos, len, im, err, done) = {
+                let player = self.player.as_ref().unwrap();
+                player.set_video_hidden(!is_active && !show_mini);
+                player.poll_speed(self.tabs[p_idx].paused, self.prefs.volume, self.prefs.speed)
+            };
+            self.tabs[p_idx].pos = pos;
+            self.tabs[p_idx].data.duration = len;
             if let Some(im) = im {
                 self.waiting_for_frame = false;
-                if self.prefs.ambient
+                if is_active
+                    && self.prefs.ambient
                     && !self.full
                     && (self.extra.ambient.is_none() || (pos - self.extra.ambient_time).abs() > 0.5)
                 {
@@ -1368,88 +1507,94 @@ impl App {
             if let Some(e) = err {
                 self.waiting_for_frame = false;
                 self.player = None;
-                let stream_error = ["opening media", "reading stream", "403", "Forbidden"]
-                    .iter()
-                    .any(|reason| e.contains(reason));
-                let can_retry_resolved = self.tab().resolved_retries < 2
-                    || self
-                        .tab()
-                        .last_resolved_retry
-                        .is_some_and(|at| at.elapsed().as_secs() >= 15);
-                if can_retry_resolved
-                    && self
-                        .tab()
-                        .data
-                        .streams
-                        .as_ref()
-                        .is_some_and(|s| s.quality == "yt-dlp")
-                    && stream_error
-                    && let Page::Watch(id) = self.tab().page.clone()
-                {
-                    if self
-                        .tab()
-                        .last_resolved_retry
-                        .is_some_and(|at| at.elapsed().as_secs() >= 15)
+                self.player_tab_id = None;
+                if is_active {
+                    let stream_error = ["opening media", "reading stream", "403", "Forbidden"]
+                        .iter()
+                        .any(|reason| e.contains(reason));
+                    let can_retry_resolved = self.tab().resolved_retries < 2
+                        || self
+                            .tab()
+                            .last_resolved_retry
+                            .is_some_and(|at| at.elapsed().as_secs() >= 15);
+                    if can_retry_resolved
+                        && self
+                            .tab()
+                            .data
+                            .streams
+                            .as_ref()
+                            .is_some_and(|s| s.quality == "yt-dlp")
+                        && stream_error
+                        && let Page::Watch(id) = self.tab().page.clone()
                     {
-                        self.current().resolved_retries = 0;
+                        if self
+                            .tab()
+                            .last_resolved_retry
+                            .is_some_and(|at| at.elapsed().as_secs() >= 15)
+                        {
+                            self.current().resolved_retries = 0;
+                        }
+                        self.current().retried_resolved = true;
+                        self.current().resolved_retries += 1;
+                        self.current().last_resolved_retry = Some(Instant::now());
+                        self.current().saved_resume = false;
+                        self.db.forget_resume(&id);
+                        self.resolved.retain(|(key, _, _)| key != &id);
+                        self.resolve_once();
+                        return;
                     }
-                    self.current().retried_resolved = true;
-                    self.current().resolved_retries += 1;
-                    self.current().last_resolved_retry = Some(Instant::now());
-                    self.current().saved_resume = false;
-                    self.db.forget_resume(&id);
-                    self.resolved.retain(|(key, _, _)| key != &id);
-                    self.resolve_once();
-                    return;
-                }
-                if self.prefs.fallback
-                    && self
+                    if self.prefs.fallback
+                        && self
+                            .tab()
+                            .data
+                            .streams
+                            .as_ref()
+                            .is_some_and(|s| s.quality != "yt-dlp" && s.quality != "local")
+                        && stream_error
+                    {
+                        self.resolve_once();
+                        return;
+                    }
+                    let can_retry_direct = self
                         .tab()
-                        .data
-                        .streams
-                        .as_ref()
-                        .is_some_and(|s| s.quality != "yt-dlp" && s.quality != "local")
-                    && stream_error
-                {
-                    self.resolve_once();
-                    return;
+                        .last_direct_retry
+                        .is_none_or(|at| at.elapsed().as_secs() >= 15);
+                    if !self.prefs.fallback
+                        && can_retry_direct
+                        && stream_error
+                        && let Some(failed_client) = self
+                            .tab()
+                            .data
+                            .streams
+                            .as_ref()
+                            .filter(|s| s.quality != "yt-dlp" && s.quality != "local")
+                            .map(|s| s.quality.clone())
+                    {
+                        self.current().last_direct_retry = Some(Instant::now());
+                        self.refresh_direct(&failed_client);
+                        return;
+                    }
                 }
-                let can_retry_direct = self
-                    .tab()
-                    .last_direct_retry
-                    .is_none_or(|at| at.elapsed().as_secs() >= 15);
-                if !self.prefs.fallback
-                    && can_retry_direct
-                    && stream_error
-                    && let Some(failed_client) = self
-                        .tab()
-                        .data
-                        .streams
-                        .as_ref()
-                        .filter(|s| s.quality != "yt-dlp" && s.quality != "local")
-                        .map(|s| s.quality.clone())
-                {
-                    self.current().last_direct_retry = Some(Instant::now());
-                    self.refresh_direct(&failed_client);
-                    return;
-                }
-                self.current().data.error = e;
-                self.current().paused = true
+                self.tabs[p_idx].data.error = e;
+                self.tabs[p_idx].paused = true;
             } else if done {
                 self.waiting_for_frame = false;
                 self.player = None;
-                self.current().paused = true;
-                self.current().pos = len;
-                self.record();
-                if let Some(pl) = self.tab().offline_playlist.clone()
-                    && pl.index + 1 < pl.items.len()
-                {
-                    self.jump_offline_playlist(pl.index + 1);
-                } else if let Some(i) = self.extra.queue.pop_front() {
-                    self.open(i.page(), false)
+                self.player_tab_id = None;
+                self.tabs[p_idx].paused = true;
+                self.tabs[p_idx].pos = len;
+                self.record_tab(p_idx);
+                if is_active {
+                    if let Some(pl) = self.tab().offline_playlist.clone()
+                        && pl.index + 1 < pl.items.len()
+                    {
+                        self.jump_offline_playlist(pl.index + 1);
+                    } else if let Some(i) = self.extra.queue.pop_front() {
+                        self.open(i.page(), false)
+                    }
                 }
-            } else if !self.tab().paused && self.last_save.elapsed().as_secs() >= 5 {
-                self.record()
+            } else if !self.tabs[p_idx].paused && self.last_save.elapsed().as_secs() >= 5 {
+                self.record_tab(p_idx)
             }
         }
         self.sync_keep_awake();
@@ -1512,6 +1657,11 @@ impl Drop for App {
         if self.keep_awake {
             self.keep_awake = false;
             set_keep_awake(false);
+        }
+        if let Some(p_idx) = self.player_tab_index()
+            && p_idx != self.active
+        {
+            self.record_tab(p_idx);
         }
         self.record();
         self.prefs.session.clear();
