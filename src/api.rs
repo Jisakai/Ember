@@ -607,7 +607,7 @@ pub fn channel_feed(
 
 pub fn playlist_all_items(id: &str, max_items: usize) -> Result<(String, Vec<Item>)> {
     let page = Page::Remote(id.to_owned());
-    let mut first = feed(&page, "")?;
+    let first = feed(&page, "")?;
     let title = first.title.clone();
     let mut items: Vec<Item> = first
         .items

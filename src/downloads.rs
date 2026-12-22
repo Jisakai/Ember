@@ -1015,8 +1015,9 @@ impl Downloads {
                     let count = list_files.len();
                     let cover_key = list_files
                         .first()
+                        .copied()
                         .map(|file| {
-                            let meta = meta_map.get(*file);
+                            let meta = meta_map.get(file);
                             let key = local_thumb_key(&downloads_dir, file, meta);
                             if key.is_empty() && backfilled < 4 {
                                 self.spawn_thumb_backfill(ui.ctx(), file, meta);
