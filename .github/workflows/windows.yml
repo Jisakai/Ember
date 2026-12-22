@@ -1,7 +1,7 @@
 name: Windows build & release
 on:
   push:
-    branches: [main]
+    branches: [main, upgrade-testing]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
