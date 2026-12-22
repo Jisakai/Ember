@@ -557,8 +557,9 @@ impl App {
             self.extra.ambient = None;
         }
         self.waiting_for_frame = true;
-        let t = self.tab();
+        let t = &self.tabs[self.active];
         if let Some(streams) = &t.data.streams {
+            let tab_id = t.id;
             self.player = Some(Player::start(
                 &self.ctx,
                 streams.clone(),
@@ -567,7 +568,7 @@ impl App {
                 t.paused,
                 t.data.duration,
             ));
-            self.player_tab_id = Some(t.id);
+            self.player_tab_id = Some(tab_id);
             self.miniplayer_dismissed = false;
             self.last_save = Instant::now();
         }
