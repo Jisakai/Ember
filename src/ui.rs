@@ -2199,14 +2199,13 @@ impl App {
                                 self.content(ui);
                             });
                     });
-                let near_bottom = scroll.state.offset.y > 40.
+                let offset_y = scroll.state.offset().y;
+                let near_bottom = offset_y > 40.
                     && scroll.content_size.y > scroll.inner_rect.height() + 40.
-                    && scroll.state.offset.y + scroll.inner_rect.height()
-                        >= scroll.content_size.y - 160.;
+                    && offset_y + scroll.inner_rect.height() >= scroll.content_size.y - 160.;
                 let pushing_down = ui.input(|i| {
                     i.smooth_scroll_delta.y < -1.
-                        || scroll.state.offset.y + scroll.inner_rect.height()
-                            >= scroll.content_size.y - 36.
+                        || offset_y + scroll.inner_rect.height() >= scroll.content_size.y - 36.
                 });
                 if near_bottom && pushing_down && !self.tab().busy && !self.tab().loading_more {
                     let can_auto_more = match &self.tab().page {
