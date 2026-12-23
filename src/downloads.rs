@@ -335,6 +335,20 @@ fn read_lossy_lines<R: std::io::Read>(reader: R, mut on_line: impl FnMut(&str) -
     }
 }
 
+fn cleanup_partial_for_id(dir: &Path, id: &str) {
+    let partial = dir.join(".partial");
+    let needle = format!("[{id}]");
+    let Ok(entries) = fs::read_dir(&partial) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().contains(&needle) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Active> {
     let id = &job.item.id;
     anyhow::ensure!(
@@ -345,6 +359,11 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
         "Invalid video ID"
     );
     fs::create_dir_all(dir)?;
+    if job.attempt > 0 {
+        // Clear any leftover .part files for this video so retries don't send
+        // stale byte ranges that YouTube's CDN rejects with HTTP 403.
+        cleanup_partial_for_id(dir, id);
+    }
     let cap = job.cap;
     let audio_m4a = crate::api::ytdlp_audio_selector(&job.audio_lang, true);
     let audio_any = crate::api::ytdlp_audio_selector(&job.audio_lang, false);
@@ -393,11 +412,25 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
             "--merge-output-format",
             "mp4",
         ]);
-    if job.attempt > 0 {
-        // Fallback pass: switch player clients if default client returns 403 or missing formats.
+    if job.attempt == 1 {
+        // 2nd pass: switch to visionos/web_safari which avoids TVHTML5 audio 403s.
         cmd.args([
+            "--no-continue",
+            "--extractor-retries",
+            "3",
             "--extractor-args",
             "youtube:player_client=visionos,web_safari",
+        ]);
+    } else if job.attempt >= 2 {
+        // 3rd pass: include mweb progressive fallback for stubborn DASH 403s.
+        cmd.args([
+            "--no-continue",
+            "--extractor-retries",
+            "3",
+            "--retry-sleep",
+            "http:3",
+            "--extractor-args",
+            "youtube:player_client=mweb,web_safari",
         ]);
     }
     let mut child = cmd
@@ -470,10 +503,10 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
             ctx_err.request_repaint();
         }
     });
-    let status = if job.attempt > 0 {
-        "Retrying with alternate client…".into()
-    } else {
-        "Preparing…".into()
+    let status = match job.attempt {
+        0 => "Preparing…".into(),
+        1 => "Retrying with alternate client…".into(),
+        _ => "Retrying with fallback stream…".into(),
     };
     Ok(Active {
         job: job.clone(),
@@ -745,9 +778,9 @@ impl Downloads {
                 || err_lower.contains("private video")
                 || err_lower.contains("video unavailable")
                 || err_lower.contains("members-only");
-            if a.job.attempt == 0 && !unrecoverable {
+            if a.job.attempt < 2 && !unrecoverable {
                 let mut retry = a.job.clone();
-                retry.attempt = 1;
+                retry.attempt += 1;
                 self.queue.push_front(retry);
                 ctx.request_repaint();
                 return toast;
