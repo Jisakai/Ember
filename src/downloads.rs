@@ -415,11 +415,15 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
             "--socket-timeout",
             "15",
             "--retries",
+            "8",
+            "--extractor-retries",
             "5",
             "--fragment-retries",
-            "5",
+            "8",
             "--retry-sleep",
             "http:2",
+            "--retry-sleep",
+            "extractor:2",
             "--retry-sleep",
             "fragment:2",
             "--match-filter",
@@ -429,20 +433,16 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
             "mp4",
         ]);
     if job.attempt == 1 {
-        // 2nd pass: switch to visionos/web_safari which avoids TVHTML5 audio 403s.
+        // 2nd pass: switch to visionos/web_safari which avoids TVHTML5 audio 403s/resets.
+        // Stale partials from attempt 0 were already cleaned above, so yt-dlp can still
+        // resume mid-stream if a transient TCP 10054 reset occurs during this attempt.
         cmd.args([
-            "--no-continue",
-            "--extractor-retries",
-            "3",
             "--extractor-args",
             "youtube:player_client=visionos,web_safari",
         ]);
     } else if job.attempt >= 2 {
-        // 3rd pass: include mweb progressive fallback for stubborn DASH 403s.
+        // 3rd pass: include mweb progressive fallback with longer backoff.
         cmd.args([
-            "--no-continue",
-            "--extractor-retries",
-            "3",
             "--retry-sleep",
             "http:3",
             "--extractor-args",
