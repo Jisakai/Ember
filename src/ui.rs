@@ -541,10 +541,16 @@ impl App {
             .clamp(1, 7);
         let width = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).floor();
         let h = width * 9. / 16.;
-        let height = h + 109. + if list.is_some() { 42. } else { 0. };
+        let height = h + 109.;
         let mut open = None;
-        let mut edit = None;
         let mut changed = false;
+        let mut reorder_target: Option<usize> = None;
+        let pointer_pos = ui.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+        let dragging_here = list.is_some_and(|lid| {
+            self.playlist_drag
+                .as_ref()
+                .is_some_and(|(dlid, _, _)| *dlid == lid)
+        });
         for (n, row) in items.chunks(cols).enumerate() {
             let (area, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
@@ -552,29 +558,70 @@ impl App {
                 continue;
             }
             for (j, i) in row.iter().enumerate() {
+                let global_idx = n * cols + j;
                 let pos = area.min + vec2((width + gap) * j as f32, 0.);
                 let r = Rect::from_min_size(pos, vec2(width, h + 91.));
                 if !ui.is_rect_visible(r) {
                     continue;
                 }
                 let res = ui
-                    .interact(r, ui.scope_id().with((n, j, &i.id)), Sense::click())
+                    .interact(
+                        r,
+                        ui.scope_id().with((n, j, &i.id)),
+                        if list.is_some() {
+                            Sense::click_and_drag()
+                        } else {
+                            Sense::click()
+                        },
+                    )
                     .on_hover_cursor(CursorIcon::PointingHand);
+                if let Some(lid) = list
+                    && res.dragged()
+                {
+                    let delta = ui.input(|inp| {
+                        inp.pointer
+                            .press_origin()
+                            .zip(inp.pointer.interact_pos())
+                            .map(|(a, b)| a.distance(b))
+                            .unwrap_or(0.)
+                    });
+                    if delta > 6. && self.playlist_drag.is_none() {
+                        self.playlist_drag = Some((lid, i.id.clone(), i.title.clone()));
+                    }
+                }
+                let is_dragged = list.is_some_and(|lid| {
+                    self.playlist_drag
+                        .as_ref()
+                        .is_some_and(|(dlid, did, _)| *dlid == lid && did == &i.id)
+                });
                 let p = ui.painter();
                 let fade = ui.ctx().animate_bool_with_time(
                     res.id.with("hover"),
                     res.hovered(),
                     if self.prefs.reduced { 0. } else { 0.14 },
                 );
-                if fade > 0. || res.is_pointer_button_down_on() {
+                if fade > 0. || res.is_pointer_button_down_on() || is_dragged {
                     p.rect_filled(
                         r.expand(6.),
                         12,
-                        if res.is_pointer_button_down_on() {
+                        if is_dragged || res.is_pointer_button_down_on() {
                             colors.active
                         } else {
                             colors.hover.gamma_multiply(fade)
                         },
+                    );
+                }
+                if dragging_here
+                    && !is_dragged
+                    && let Some(pt) = pointer_pos
+                    && r.expand(6.).contains(pt)
+                {
+                    let after = pt.x > r.center().x;
+                    reorder_target = Some(if after { global_idx + 1 } else { global_idx });
+                    let x = if after { r.right() + 5. } else { r.left() - 5. };
+                    p.line_segment(
+                        [pos2(x, r.top()), pos2(x, r.bottom())],
+                        Stroke::new(3., ACCENT),
                     );
                 }
                 let image = Rect::from_min_size(pos, vec2(width, h));
@@ -710,33 +757,51 @@ impl App {
                         res.middle_clicked() || ui.input(|a| a.modifiers.ctrl),
                     ))
                 }
-                if let Some(id) = list {
-                    ui.scope_builder(
-                        UiBuilder::new()
-                            .max_rect(Rect::from_min_size(r.left_bottom(), vec2(width, 36.))),
-                        |ui| {
-                            ui.horizontal(|ui| {
-                                for (label, dir) in [("Earlier", -1), ("Later", 1), ("Remove", 0)] {
-                                    if ui.button(label).clicked() {
-                                        edit = Some((id, i.id.clone(), dir))
-                                    }
-                                }
+            }
+        }
+        if let Some(lid) = list
+            && let Some((dlid, drag_id, drag_title)) = self.playlist_drag.clone()
+            && dlid == lid
+        {
+            if let Some(pt) = pointer_pos {
+                Area::new(Id::unique("playlist-drag-ghost"))
+                    .fixed_pos(pt + vec2(14., 12.))
+                    .order(Order::Tooltip)
+                    .interactable(false)
+                    .show(ui.ctx(), |ui| {
+                        Frame::NONE
+                            .fill(colors.raised)
+                            .stroke(Stroke::new(1.5, ACCENT))
+                            .corner_radius(10)
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                let hint = if let Some(idx) = reorder_target {
+                                    format!("Move to position #{}", idx + 1)
+                                } else {
+                                    "Drag over another video to reorder".into()
+                                };
+                                ui.label(txt(&drag_title, 13., colors.white));
+                                ui.label(txt(&hint, 11.5, ACCENT));
                             });
-                        },
-                    );
+                    });
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.playlist_drag = None;
+                if let Some(mut target_idx) = reorder_target {
+                    if let Some(from) = items.iter().position(|x| x.id == drag_id)
+                        && from < target_idx
+                    {
+                        target_idx = target_idx.saturating_sub(1);
+                    }
+                    self.check(self.db.reorder_playlist_item(lid, &drag_id, target_idx));
+                    self.refresh_local();
+                    return true;
                 }
+            } else {
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             }
         }
         if changed {
-            return true;
-        }
-        if let Some((id, item, dir)) = edit {
-            if dir == 0 {
-                self.remove_playlist(id, &item);
-                return true;
-            }
-            self.check(self.db.edit(id, &item, dir));
-            self.refresh_local();
             return true;
         }
         if let Some((p, new)) = open {
@@ -919,7 +984,7 @@ impl App {
             });
         }
         if show(
-            "playback speed ambient theater automatic recovery quality audio voice dub language original subtitles captions cc fullscreen client resolver yt-dlp volume prepare miniplayer tray background tab always video",
+            "playback speed ambient theater automatic recovery quality audio voice dub language youtube titles region original subtitles captions cc fullscreen client resolver yt-dlp volume prepare miniplayer tray background tab always video",
         ) {
             ui.add_space(12.);
             card(ui).show(ui, |ui| {
@@ -987,6 +1052,22 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
             });
             ui.label(txt(
                 "Always plays the video’s original voice by default. Pick a language to prefer dubbed audio when available.",
+                13.,
+                colors.muted,
+            ));
+            ui.add_space(6.);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("YouTube titles & region");
+                ComboBox::from_id_salt("yt-lang")
+                    .selected_text(api::yt_lang_label(&self.prefs.yt_lang))
+                    .show_ui(ui, |ui| {
+                        for (code, _, label) in api::YT_LANGS {
+                            ui.selectable_value(&mut self.prefs.yt_lang, code.into(), label);
+                        }
+                    });
+            });
+            ui.label(txt(
+                "Sets the language YouTube uses for video titles and channel pages so titles stay consistent instead of mixing translations.",
                 13.,
                 colors.muted,
             ));
@@ -1474,17 +1555,19 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                 .iter()
                 .filter(|i| !i.is_channel && !i.is_playlist)
                 .count();
+            let has_more = matches!(page, Page::Remote(_)) && !self.tab().data.more.is_empty();
             let mut download_all = false;
             ui.horizontal_wrapped(|ui| {
                 heading(ui, &title);
                 if !self.tab().busy && count > 0 {
                     ui.add_space(10.);
+                    let btn_label = if has_more {
+                        format!("Download playlist offline ({count}+)")
+                    } else {
+                        format!("Download playlist offline ({count})")
+                    };
                     if ui
-                        .button(txt(
-                            &format!("Download playlist offline ({count})"),
-                            13.5,
-                            ACCENT,
-                        ))
+                        .button(txt(&btn_label, 13.5, ACCENT))
                         .on_hover_text(
                             "Queue all videos in this playlist into a matching offline list",
                         )
@@ -1495,8 +1578,14 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                 }
             });
             if download_all {
-                let items = self.tab().data.items.clone();
-                self.download_playlist_items(&title, &items);
+                if let Page::Remote(ref pl_id) = page
+                    && has_more
+                {
+                    self.download_remote_playlist(pl_id.clone(), title);
+                } else {
+                    let items = self.tab().data.items.clone();
+                    self.download_playlist_items(&title, &items);
+                }
             }
         } else {
             heading(ui, self.tab().title())
@@ -2748,6 +2837,10 @@ impl App {
                     self.more_related();
                 }
             }
+        }
+        if prev.yt_lang != self.prefs.yt_lang {
+            api::set_yt_lang(&self.prefs.yt_lang);
+            self.invalidate_home();
         }
         if prev.hide_shorts != self.prefs.hide_shorts
             || prev.hide_watched != self.prefs.hide_watched

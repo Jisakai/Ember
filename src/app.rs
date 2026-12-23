@@ -172,6 +172,7 @@ pub struct App {
     topic_offset: usize,
     pub error: Option<String>,
     pub url_text: String,
+    pub playlist_drag: Option<(i64, String, String)>,
 }
 impl App {
     pub fn new(ctx: Context, db: Store, prefs: Settings, backdrop: Backdrop, page: Page) -> Self {
@@ -226,7 +227,9 @@ impl App {
             topic_offset: 0,
             error: None,
             url_text: String::new(),
+            playlist_drag: None,
         };
+        api::set_yt_lang(&a.prefs.yt_lang);
         a.load(page);
         if a.prefs.backdrop_mode() == "wallpaper" {
             a.refresh_wallpaper();
@@ -1033,7 +1036,7 @@ impl App {
     pub fn download_remote_playlist(&mut self, playlist_id: String, fallback_title: String) {
         self.notify(format!("Loading “{fallback_title}” for offline download…"));
         self.request(Job::PlaylistDownload, move || {
-            let (title, items) = api::playlist_all_items(&playlist_id, 200)?;
+            let (title, items) = api::playlist_all_items(&playlist_id, 1000)?;
             Ok(Data {
                 title: if title.is_empty() {
                     fallback_title

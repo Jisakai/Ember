@@ -25,6 +25,7 @@ pub struct Settings {
     pub origin: Option<[f32; 2]>,
     pub quality: u32,
     pub audio_lang: String,
+    pub yt_lang: String,
     pub subtitle_lang: String,
     pub reduced: bool,
     pub light: bool,
@@ -65,6 +66,7 @@ impl Default for Settings {
             origin: None,
             quality: 1080,
             audio_lang: "original".into(),
+            yt_lang: "en".into(),
             subtitle_lang: "off".into(),
             reduced: false,
             light: false,
@@ -374,6 +376,36 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+    pub fn reorder_offline_list_item(
+        &self,
+        list: i64,
+        file: &str,
+        target_index: usize,
+    ) -> Result<()> {
+        let mut files = self.offline_list_files(list)?;
+        let Some(from) = files.iter().position(|f| f == file) else {
+            return Ok(());
+        };
+        let item = files.remove(from);
+        let to = target_index.min(files.len());
+        files.insert(to, item);
+        let tx = self.db.unchecked_transaction()?;
+        for (idx, f) in files.iter().enumerate() {
+            tx.execute(
+                "UPDATE offline_list_items SET rank=?1 WHERE list=?2 AND file=?3",
+                params![idx as i64 + 1, list, f],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn delete_offline_file(&self, file: &str) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM offline_list_items WHERE file=?", [file])?;
+        tx.execute("DELETE FROM offline_meta WHERE file=?", [file])?;
+        tx.commit()?;
+        Ok(())
+    }
     pub fn save_offline_meta(&self, m: &OfflineMeta) -> Result<()> {
         self.db.execute(
             "INSERT OR REPLACE INTO offline_meta(file,video_id,title,channel,duration,thumb_path,sub_en,sub_en_auto,sub_tr,sub_tr_auto)
@@ -474,6 +506,28 @@ impl Store {
             }
             tx.commit()?;
         }
+        Ok(())
+    }
+    pub fn reorder_playlist_item(&self, list: i64, id: &str, target_index: usize) -> Result<()> {
+        let mut ids: Vec<String> = self
+            .db
+            .prepare("SELECT id FROM playlist_items WHERE list=? ORDER BY rank")?
+            .query_map([list], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let Some(from) = ids.iter().position(|x| x == id) else {
+            return Ok(());
+        };
+        let item = ids.remove(from);
+        let to = target_index.min(ids.len());
+        ids.insert(to, item);
+        let tx = self.db.unchecked_transaction()?;
+        for (idx, item_id) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE playlist_items SET rank=?1 WHERE list=?2 AND id=?3",
+                params![idx as i64 + 1, list, item_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
     pub fn items(&self, p: &Page) -> Result<Vec<Item>> {
@@ -783,6 +837,21 @@ mod tests {
         assert!(db.add_to_offline_list(dev, "Systems [bbbbbbbbbbb].mp4")?);
         assert!(db.add_to_offline_list(flight, "Rust [aqz-KE-bpKQ].mp4")?);
         db.move_offline_list_item(dev, "Systems [bbbbbbbbbbb].mp4", -1)?;
+        assert_eq!(
+            db.offline_list_files(dev)?,
+            ["Systems [bbbbbbbbbbb].mp4", "Rust [aqz-KE-bpKQ].mp4"]
+        );
+        db.add_to_offline_list(dev, "Third [ccccccccccc].mp4")?;
+        db.reorder_offline_list_item(dev, "Third [ccccccccccc].mp4", 0)?;
+        assert_eq!(
+            db.offline_list_files(dev)?,
+            [
+                "Third [ccccccccccc].mp4",
+                "Systems [bbbbbbbbbbb].mp4",
+                "Rust [aqz-KE-bpKQ].mp4",
+            ]
+        );
+        db.delete_offline_file("Third [ccccccccccc].mp4")?;
         assert_eq!(
             db.offline_list_files(dev)?,
             ["Systems [bbbbbbbbbbb].mp4", "Rust [aqz-KE-bpKQ].mp4"]

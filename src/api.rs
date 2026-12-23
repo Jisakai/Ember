@@ -4,7 +4,10 @@ use base64::Engine;
 use serde_json::{Value as V, json};
 use std::{
     collections::HashSet,
-    sync::{LazyLock, Mutex},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -31,6 +34,30 @@ pub const AUDIO_LANGS: [(&str, &str); 13] = [
     ("hi", "Hindi"),
     ("it", "Italian"),
 ];
+pub const YT_LANGS: [(&str, &str, &str); 7] = [
+    ("en", "US", "English (US)"),
+    ("tr", "TR", "Türkçe (TR)"),
+    ("de", "DE", "Deutsch (DE)"),
+    ("es", "ES", "Español (ES)"),
+    ("fr", "FR", "Français (FR)"),
+    ("ja", "JP", "日本語 (JP)"),
+    ("ko", "KR", "한국어 (KR)"),
+];
+static YT_LANG_IDX: AtomicUsize = AtomicUsize::new(0);
+pub fn set_yt_lang(code: &str) {
+    let idx = YT_LANGS
+        .iter()
+        .position(|(hl, _, _)| *hl == code)
+        .unwrap_or(0);
+    YT_LANG_IDX.store(idx, Relaxed);
+}
+pub fn yt_lang_label(code: &str) -> &'static str {
+    YT_LANGS
+        .iter()
+        .find(|(hl, _, _)| *hl == code)
+        .map(|(_, _, label)| *label)
+        .unwrap_or("English (US)")
+}
 pub fn audio_lang_label(code: &str) -> &'static str {
     AUDIO_LANGS
         .iter()
@@ -188,8 +215,12 @@ fn post(method: &str, mut body: V, client: &str) -> Result<V> {
         "ANDROID" => "21.03.35",
         _ => "2.20260114.01.00",
     };
+    let (hl, gl, _) = YT_LANGS
+        .get(YT_LANG_IDX.load(Relaxed))
+        .copied()
+        .unwrap_or(YT_LANGS[0]);
     body["context"] =
-        json!({"client":{"clientName":client,"clientVersion":version,"hl":"en","gl":"US"}});
+        json!({"client":{"clientName":client,"clientVersion":version,"hl":hl,"gl":gl}});
     let mut r = HTTP
         .post(format!(
             "https://www.youtube.com/youtubei/v1/{method}?prettyPrint=false"
@@ -462,7 +493,10 @@ fn collect(v: &V, out: &mut Data, seen: &mut HashSet<String>) {
                         }
                     }
                     "continuationItemRenderer" => {
-                        out.more = s(&get(x, "continuationCommand")["token"])
+                        let tok = s(&get(x, "continuationCommand")["token"]);
+                        if !tok.is_empty() {
+                            out.more = tok;
+                        }
                     }
                     "reelShelfRenderer" => collect(&x["items"], out, seen),
                     "shortsLockupViewModel" | "reelItemRenderer" => {
@@ -624,7 +658,7 @@ pub fn playlist_all_items(id: &str, max_items: usize) -> Result<(String, Vec<Ite
     let mut seen: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
     let mut token = first.more;
     let mut rounds = 0;
-    while !token.is_empty() && items.len() < max_items && rounds < 3 {
+    while !token.is_empty() && items.len() < max_items && rounds < 15 {
         rounds += 1;
         let Ok(next) = feed(&page, &token) else {
             break;

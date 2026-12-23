@@ -96,6 +96,9 @@ pub struct Downloads {
     rename_draft: String,
     confirm_delete_list: Option<i64>,
     dragging: Option<(String, String)>,
+    select_mode: bool,
+    selected_files: HashSet<String>,
+    confirm_delete_files: Vec<String>,
 }
 
 impl Default for Downloads {
@@ -118,6 +121,9 @@ impl Default for Downloads {
             rename_draft: String::new(),
             confirm_delete_list: None,
             dragging: None,
+            select_mode: false,
+            selected_files: HashSet::new(),
+            confirm_delete_files: Vec::new(),
         }
     }
 }
@@ -781,10 +787,62 @@ impl Downloads {
     }
 
     fn reveal(&mut self, path: &Path) {
-        let arg = format!("/select,{}", path.display());
-        if let Err(e) = Command::new("explorer.exe").arg(arg).spawn() {
+        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let raw = resolved.to_string_lossy();
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        if let Err(e) = Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{clean}\""))
+            .spawn()
+        {
             self.error = Some(e.to_string());
         }
+    }
+
+    fn delete_files(&mut self, db: &Store, files: &[String]) -> (usize, Option<String>) {
+        let Ok(dir) = folder() else {
+            return (0, Some("Could not locate Downloads folder".into()));
+        };
+        let meta_dir = dir.join(".meta");
+        let mut deleted = 0usize;
+        let mut last_err = None;
+        for file in files {
+            let path = dir.join(file);
+            let meta = db.offline_meta_for(file);
+            let vid = meta
+                .as_ref()
+                .map(|m| m.video_id.clone())
+                .filter(|s| !s.is_empty())
+                .or_else(|| video_id_from_filename(file));
+            if path.exists()
+                && let Err(e) = fs::remove_file(&path)
+            {
+                last_err = Some(e.to_string());
+                continue;
+            }
+            if let Some(m) = &meta {
+                for sidecar in [&m.thumb_path, &m.sub_en, &m.sub_tr] {
+                    if !sidecar.is_empty() {
+                        let _ = fs::remove_file(sidecar);
+                    }
+                }
+            }
+            if let Some(id) = vid {
+                for name in [
+                    format!("{id}.jpg"),
+                    format!("{id}.en.vtt"),
+                    format!("{id}.en.auto.vtt"),
+                    format!("{id}.tr.vtt"),
+                    format!("{id}.tr.auto.vtt"),
+                ] {
+                    let _ = fs::remove_file(meta_dir.join(name));
+                }
+            }
+            let _ = db.delete_offline_file(file);
+            self.selected_files.remove(file);
+            deleted += 1;
+        }
+        self.refresh();
+        (deleted, last_err)
     }
 
     pub fn show(
@@ -902,6 +960,34 @@ impl Downloads {
                     self.selected_list = None;
                     self.confirm_delete_list = None;
                     self.renaming_list = None;
+                    self.select_mode = false;
+                    self.selected_files.clear();
+                    self.confirm_delete_files.clear();
+                }
+            }
+            if !self.files.is_empty()
+                && (self.view == DownloadsView::All || self.selected_list.is_some())
+            {
+                ui.add_space(6.);
+                let label = if self.select_mode { "Done" } else { "Select" };
+                if ui
+                    .button(txt(
+                        label,
+                        13.5,
+                        if self.select_mode {
+                            ACCENT
+                        } else {
+                            colors.body
+                        },
+                    ))
+                    .on_hover_text("Select multiple downloaded videos to delete")
+                    .clicked()
+                {
+                    self.select_mode = !self.select_mode;
+                    if !self.select_mode {
+                        self.selected_files.clear();
+                        self.confirm_delete_files.clear();
+                    }
                 }
             }
         });
@@ -1556,18 +1642,98 @@ impl Downloads {
             return action;
         }
 
+        if self.select_mode && (self.view == DownloadsView::All || self.selected_list.is_some()) {
+            let visible_set: HashSet<&str> = visible_files.iter().map(String::as_str).collect();
+            self.selected_files
+                .retain(|f| visible_set.contains(f.as_str()));
+            let count = self.selected_files.len();
+            card(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(txt(&format!("{count} selected"), 14., colors.white));
+                    if ui.button("Select all").clicked() {
+                        for f in &visible_files {
+                            self.selected_files.insert(f.clone());
+                        }
+                    }
+                    if count > 0 && ui.button("Clear").clicked() {
+                        self.selected_files.clear();
+                        self.confirm_delete_files.clear();
+                    }
+                    if ui
+                        .add_enabled(
+                            count > 0,
+                            Button::new(txt(&format!("Delete selected ({count})"), 14., ACCENT)),
+                        )
+                        .clicked()
+                    {
+                        self.confirm_delete_files = self.selected_files.iter().cloned().collect();
+                    }
+                    if ui.button("Done").clicked() {
+                        self.select_mode = false;
+                        self.selected_files.clear();
+                        self.confirm_delete_files.clear();
+                    }
+                });
+            });
+            ui.add_space(8.);
+        }
+
+        if !self.confirm_delete_files.is_empty() {
+            let pending = self.confirm_delete_files.clone();
+            let prompt = if pending.len() == 1 {
+                let f = &pending[0];
+                let name = meta_map
+                    .get(f)
+                    .map(|m| m.title.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| display_title_from_filename(f));
+                format!("Delete “{name}” permanently from disk?")
+            } else {
+                format!(
+                    "Delete {} downloaded videos permanently from disk?",
+                    pending.len()
+                )
+            };
+            card(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(txt(&prompt, 14., colors.white));
+                    if ui.button(txt("Delete permanently", 14., ACCENT)).clicked() {
+                        self.confirm_delete_files.clear();
+                        let (deleted, err) = self.delete_files(db, &pending);
+                        if let Some(e) = err {
+                            self.error = Some(e);
+                        }
+                        if deleted > 0 {
+                            action = Some(DownloadAction::Notify(if deleted == 1 {
+                                "Deleted video from disk".into()
+                            } else {
+                                format!("Deleted {deleted} videos from disk")
+                            }));
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_delete_files.clear();
+                    }
+                });
+            });
+            ui.add_space(8.);
+        }
+
         // Responsive card grid with local thumbnails & drag-and-drop.
         let gap = 18.;
         let cols = (((ui.available_width() + gap) / 278.).floor() as usize).clamp(1, 7);
         let width = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).floor();
         let thumb_h = width * 9. / 16.;
-        let in_list = self.selected_list.is_some();
-        let row_height = thumb_h + 106. + if in_list { 36. } else { 0. };
+        let row_height = thumb_h + 106.;
 
         let mut list_edit: Option<(i64, String, i64)> = None;
+        let mut reorder_target: Option<usize> = None;
         let mut toggle_membership: Option<(i64, String, String, bool)> = None;
         let mut fetch_subs_for: Option<(String, String, String)> = None;
         let mut reveal_path: Option<PathBuf> = None;
+        let mut delete_req: Option<String> = None;
 
         // Backfill missing local thumbnails lazily (max 4 per frame to stay light).
         let mut backfilled = 0;
@@ -1612,11 +1778,15 @@ impl Downloads {
                     .interact(
                         card_rect,
                         ui.scope_id().with(("offline-card", row_idx, col_idx, file)),
-                        Sense::click_and_drag(),
+                        if self.select_mode {
+                            Sense::click()
+                        } else {
+                            Sense::click_and_drag()
+                        },
                     )
                     .on_hover_cursor(CursorIcon::PointingHand);
 
-                if res.dragged() {
+                if !self.select_mode && res.dragged() {
                     let delta = ui.input(|i| {
                         i.pointer
                             .press_origin()
@@ -1631,15 +1801,42 @@ impl Downloads {
 
                 let p = ui.painter();
                 let is_dragged = self.dragging.as_ref().is_some_and(|(f, _)| f == file);
-                if res.hovered() || res.is_pointer_button_down_on() || is_dragged {
+                let is_selected = self.select_mode && self.selected_files.contains(file);
+                if res.hovered() || res.is_pointer_button_down_on() || is_dragged || is_selected {
                     p.rect_filled(
                         card_rect.expand(6.),
                         12,
-                        if is_dragged || res.is_pointer_button_down_on() {
+                        if is_dragged || is_selected || res.is_pointer_button_down_on() {
                             colors.active
                         } else {
                             colors.hover
                         },
+                    );
+                }
+                if is_selected {
+                    p.rect_stroke(
+                        card_rect.expand(6.),
+                        12,
+                        Stroke::new(2., ACCENT),
+                        StrokeKind::Inside,
+                    );
+                }
+                if self.selected_list.is_some()
+                    && dragging_active
+                    && !is_dragged
+                    && let Some(pt) = pointer_pos
+                    && card_rect.expand(6.).contains(pt)
+                {
+                    let after = pt.x > card_rect.center().x;
+                    reorder_target = Some(if after { global_idx + 1 } else { global_idx });
+                    let x = if after {
+                        card_rect.right() + 5.
+                    } else {
+                        card_rect.left() - 5.
+                    };
+                    p.line_segment(
+                        [pos2(x, card_rect.top()), pos2(x, card_rect.bottom())],
+                        Stroke::new(3., ACCENT),
                     );
                 }
                 let image = Rect::from_min_size(pos, vec2(width, thumb_h));
@@ -1662,6 +1859,30 @@ impl Downloads {
                     ));
                 }
                 rim(p, image, 8, res.hovered() || res.context_menu_opened());
+
+                if self.select_mode {
+                    let c = image.left_top() + vec2(18., 18.);
+                    p.circle_filled(
+                        c,
+                        11.,
+                        if is_selected {
+                            ACCENT
+                        } else {
+                            Color32::from_black_alpha(165)
+                        },
+                    );
+                    p.circle_stroke(c, 11., Stroke::new(1.5, Color32::WHITE));
+                    if is_selected {
+                        p.line_segment(
+                            [c + vec2(-4.5, 0.5), c + vec2(-1.2, 3.8)],
+                            Stroke::new(2., Color32::WHITE),
+                        );
+                        p.line_segment(
+                            [c + vec2(-1.2, 3.8), c + vec2(5., -3.5)],
+                            Stroke::new(2., Color32::WHITE),
+                        );
+                    }
+                }
 
                 // CC badge if local EN/TR subtitles exist.
                 if !local_subs.is_empty() {
@@ -1718,7 +1939,7 @@ impl Downloads {
                     colors.muted,
                 );
 
-                // Context menu: Play, Add/Move to list, Download subtitles, Reveal in folder.
+                // Context menu: Play, Add/Move to list, Download subtitles, Show in folder, Delete.
                 res.context_menu(|ui| {
                     ui.set_min_width(195.);
                     let play_label = if self.selected_list.is_some() {
@@ -1780,35 +2001,27 @@ impl Downloads {
                         reveal_path = Some(path.clone());
                         ui.close();
                     }
+                    ui.separator();
+                    if ui.button(txt("Delete from disk", 14., ACCENT)).clicked() {
+                        delete_req = Some(file.clone());
+                        ui.close();
+                    }
                 });
 
                 if res.clicked() {
-                    let pl = self
-                        .selected_list
-                        .and_then(|lid| make_playlist(lid, global_idx));
-                    action = Some(DownloadAction::Play {
-                        file: file.clone(),
-                        playlist: pl,
-                    });
-                }
-
-                // Inline reorder / remove controls when viewing a custom list.
-                if let Some(lid) = self.selected_list {
-                    ui.scope_builder(
-                        UiBuilder::new().max_rect(Rect::from_min_size(
-                            card_rect.left_bottom(),
-                            vec2(width, 32.),
-                        )),
-                        |ui| {
-                            ui.horizontal(|ui| {
-                                for (lbl, dir) in [("Earlier", -1), ("Later", 1), ("Remove", 0)] {
-                                    if ui.button(lbl).clicked() {
-                                        list_edit = Some((lid, file.clone(), dir));
-                                    }
-                                }
-                            });
-                        },
-                    );
+                    if self.select_mode {
+                        if !self.selected_files.remove(file) {
+                            self.selected_files.insert(file.clone());
+                        }
+                    } else {
+                        let pl = self
+                            .selected_list
+                            .and_then(|lid| make_playlist(lid, global_idx));
+                        action = Some(DownloadAction::Play {
+                            file: file.clone(),
+                            playlist: pl,
+                        });
+                    }
                 }
             }
         }
@@ -1827,8 +2040,12 @@ impl Downloads {
                             .corner_radius(10)
                             .inner_margin(Margin::symmetric(10, 6))
                             .show(ui, |ui| {
-                                let hint = if let Some((_, ref target_name)) = drop_target {
+                                let hint = if let Some(idx) = reorder_target {
+                                    format!("Move to position #{}", idx + 1)
+                                } else if let Some((_, ref target_name)) = drop_target {
                                     format!("Add to {target_name}")
+                                } else if self.selected_list.is_some() {
+                                    "Drag over another video to reorder".into()
                                 } else {
                                     "Drag onto a list above".into()
                                 };
@@ -1839,7 +2056,18 @@ impl Downloads {
             }
             if !ui.input(|i| i.pointer.primary_down()) {
                 self.dragging = None;
-                if let Some((lid, lname)) = drop_target {
+                if let Some(lid) = self.selected_list
+                    && let Some(mut target_idx) = reorder_target
+                {
+                    if let Some(from) = visible_files.iter().position(|f| f == &drag_file)
+                        && from < target_idx
+                    {
+                        target_idx = target_idx.saturating_sub(1);
+                    }
+                    if let Err(e) = db.reorder_offline_list_item(lid, &drag_file, target_idx) {
+                        self.error = Some(e.to_string());
+                    }
+                } else if let Some((lid, lname)) = drop_target {
                     match db.add_to_offline_list(lid, &drag_file) {
                         Ok(true) => {
                             action = Some(DownloadAction::Notify(format!("Added to {lname}")));
@@ -1853,6 +2081,10 @@ impl Downloads {
             } else {
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             }
+        }
+
+        if let Some(file) = delete_req {
+            self.confirm_delete_files = vec![file];
         }
 
         if let Some((lid, lname, file, was_member)) = toggle_membership {
