@@ -1109,6 +1109,8 @@ fn resolve_with(id: &str, cap: u32, extractor: &str, audio_lang: &str) -> Result
     );
     let output = std::process::Command::new(exe)
         .creation_flags(0x08000000)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8:replace")
         .args([
             "--ignore-config",
             "--no-playlist",

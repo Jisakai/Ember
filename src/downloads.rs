@@ -309,6 +309,26 @@ fn clean_ytdlp_error(line: &str) -> Option<String> {
     (!clean.is_empty()).then(|| clean.to_owned())
 }
 
+// Read child stdout/stderr as raw bytes and decode lossily so non-UTF-8 console
+// output (e.g. cp1254 Turkish titles) never terminates the reader and closes
+// the pipe on yt-dlp (which surfaces as `[Errno 22] Invalid argument` on Windows).
+fn read_lossy_lines<R: std::io::Read>(reader: R, mut on_line: impl FnMut(&str) -> bool) {
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&buf);
+                if !on_line(text.trim_end_matches(['\r', '\n'])) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Active> {
     let id = &job.item.id;
     anyhow::ensure!(
@@ -328,6 +348,8 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
     let mut cmd = Command::new(bin.join("resolver/yt-dlp.exe"));
     cmd.current_dir(bin)
         .creation_flags(0x08000000)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8:replace")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -392,7 +414,7 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
     let ctx_out = ctx.clone();
     std::thread::spawn(move || {
         let mut track = "Video";
-        for line in BufReader::new(out).lines().map_while(Result::ok) {
+        read_lossy_lines(out, |line| {
             let s = line.trim();
             if s.starts_with("[download] Destination:") {
                 track = if s.ends_with(".m4a")
@@ -410,21 +432,22 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
             } else if s.starts_with("[Merger]") || s.starts_with("[Fixup") {
                 "Combining audio and video…".into()
             } else {
-                continue;
+                return true;
             };
             if tx.send(msg).is_err() {
-                break;
+                return false;
             }
             ctx_out.request_repaint_after(Duration::from_millis(150));
-        }
+            true
+        });
         ctx_out.request_repaint();
     });
     let ctx_err = ctx.clone();
     let err_thread = std::thread::spawn(move || {
         let mut saw_error = false;
         let mut fallback = String::new();
-        for line in BufReader::new(err).lines().map_while(Result::ok) {
-            if let Some(msg) = clean_ytdlp_error(&line) {
+        read_lossy_lines(err, |line| {
+            if let Some(msg) = clean_ytdlp_error(line) {
                 saw_error = true;
                 let _ = err_tx.send(msg);
                 ctx_err.request_repaint();
@@ -434,7 +457,8 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
                     fallback = trimmed.to_owned();
                 }
             }
-        }
+            true
+        });
         if !saw_error && !fallback.is_empty() {
             let _ = err_tx.send(fallback);
             ctx_err.request_repaint();
@@ -621,6 +645,38 @@ impl Downloads {
             queued += 1;
         }
         (queued, linked)
+    }
+
+    pub fn cancel_playlist(&mut self, list_id: i64) -> usize {
+        let before = self.queue.len();
+        self.queue.retain(|j| j.auto_list != Some(list_id));
+        let mut removed = before - self.queue.len();
+        if let Some(a) = &mut self.active
+            && a.job.auto_list == Some(list_id)
+            && !a.cancelled
+            && !a.status.starts_with("Combining")
+        {
+            a.cancelled = a.child.kill().is_ok();
+            if a.cancelled {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    pub fn cancel_all(&mut self) -> usize {
+        let mut removed = self.queue.len();
+        self.queue.clear();
+        if let Some(a) = &mut self.active
+            && !a.cancelled
+            && !a.status.starts_with("Combining")
+        {
+            a.cancelled = a.child.kill().is_ok();
+            if a.cancelled {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     pub fn tick(&mut self, ctx: &Context, db: &Store) -> Option<String> {
@@ -856,7 +912,108 @@ impl Downloads {
             ui.add_space(6.);
         }
 
-        // Active / queued / failed download status.
+        // Active / queued / failed download status + bulk playlist cancel controls.
+        let mut pending_playlists: Vec<(i64, String, usize)> = Vec::new();
+        let mut add_pl_count = |list_id: i64| {
+            if let Some(entry) = pending_playlists
+                .iter_mut()
+                .find(|(id, _, _)| *id == list_id)
+            {
+                entry.2 += 1;
+            } else {
+                let name = lists
+                    .iter()
+                    .find(|(id, _)| *id == list_id)
+                    .map(|(_, n)| n.clone())
+                    .unwrap_or_else(|| "Playlist".to_owned());
+                pending_playlists.push((list_id, name, 1));
+            }
+        };
+        if let Some(a) = &self.active
+            && !a.cancelled
+            && let Some(lid) = a.job.auto_list
+        {
+            add_pl_count(lid);
+        }
+        for j in &self.queue {
+            if let Some(lid) = j.auto_list {
+                add_pl_count(lid);
+            }
+        }
+        let active_count = usize::from(self.active.as_ref().is_some_and(|a| !a.cancelled));
+        let total_pending = active_count + self.queue.len();
+        let mut cancel_pl_req: Option<(i64, String)> = None;
+        let mut cancel_all_req = false;
+        let mut retry_all_failed = false;
+        let mut dismiss_all_failed = false;
+        if !pending_playlists.is_empty() || total_pending >= 2 || self.failed.len() >= 2 {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8., 6.);
+                if total_pending > 0 {
+                    ui.label(txt(
+                        &format!(
+                            "Queue  ·  {active_count} active, {} queued",
+                            self.queue.len()
+                        ),
+                        13.,
+                        colors.muted,
+                    ));
+                }
+                for (lid, name, count) in &pending_playlists {
+                    if ui
+                        .button(txt(
+                            &format!("Cancel playlist “{name}” ({count})"),
+                            13.5,
+                            ACCENT,
+                        ))
+                        .on_hover_text("Cancel all remaining downloads in this playlist")
+                        .clicked()
+                    {
+                        cancel_pl_req = Some((*lid, name.clone()));
+                    }
+                }
+                if total_pending >= 2
+                    && (pending_playlists.len() != 1 || pending_playlists[0].2 < total_pending)
+                    && ui
+                        .button(txt(&format!("Cancel all ({total_pending})"), 13.5, ACCENT))
+                        .clicked()
+                {
+                    cancel_all_req = true;
+                }
+                if self.failed.len() >= 2 {
+                    if ui
+                        .button(format!("Retry all failed ({})", self.failed.len()))
+                        .clicked()
+                    {
+                        retry_all_failed = true;
+                    }
+                    if ui.button("Dismiss all failed").clicked() {
+                        dismiss_all_failed = true;
+                    }
+                }
+            });
+            ui.add_space(6.);
+        }
+        if let Some((lid, name)) = cancel_pl_req {
+            let n = self.cancel_playlist(lid);
+            action = Some(DownloadAction::Notify(format!(
+                "Cancelled playlist download “{name}” ({n})"
+            )));
+        } else if cancel_all_req {
+            let n = self.cancel_all();
+            action = Some(DownloadAction::Notify(format!("Cancelled {n} downloads")));
+        }
+        if retry_all_failed {
+            let failed = std::mem::take(&mut self.failed);
+            for mut j in failed {
+                j.attempt = 0;
+                j.reason.clear();
+                self.queue.push_back(j);
+            }
+            ui.ctx().request_repaint();
+        } else if dismiss_all_failed {
+            self.failed.clear();
+        }
         if let Some(a) = &mut self.active {
             card(ui).show(ui, |ui| {
                 ui.strong(&a.job.item.title);
@@ -876,38 +1033,66 @@ impl Downloads {
             });
             ui.add_space(6.);
         }
-        self.queue.retain(|j| {
-            ui.horizontal(|ui| {
-                let keep = !ui.button("Cancel").clicked();
-                ui.label(format!("Queued · up to {}p", j.cap));
-                ui.add(Label::new(&j.item.title).truncate());
-                keep
-            })
-            .inner
-        });
-        self.failed.retain(|j| {
-            ui.horizontal(|ui| {
-                if ui.button("Retry").clicked() {
-                    let mut retry = j.clone();
-                    retry.attempt = 0;
-                    retry.reason.clear();
-                    self.queue.push_back(retry);
-                    ui.ctx().request_repaint();
-                    return false;
-                }
-                let keep = !ui.button("Dismiss").clicked();
-                ui.colored_label(Color32::LIGHT_RED, "Failed");
-                ui.add(Label::new(&j.item.title).truncate());
-                if !j.reason.is_empty() {
-                    ui.add(
-                        Label::new(txt(&format!("·  {}", j.reason), 12.5, colors.muted)).truncate(),
-                    )
-                    .on_hover_text(&j.reason);
-                }
-                keep
-            })
-            .inner
-        });
+        let show_queue_rows = |ui: &mut Ui, queue: &mut VecDeque<Job>| {
+            queue.retain(|j| {
+                ui.horizontal(|ui| {
+                    let keep = !ui.button("Cancel").clicked();
+                    ui.label(format!("Queued · up to {}p", j.cap));
+                    ui.add(Label::new(&j.item.title).truncate());
+                    keep
+                })
+                .inner
+            });
+        };
+        if self.queue.len() > 5 {
+            ScrollArea::vertical()
+                .id_salt("download-queue-scroll")
+                .max_height(210.)
+                .show(ui, |ui| show_queue_rows(ui, &mut self.queue));
+            ui.add_space(6.);
+        } else if !self.queue.is_empty() {
+            show_queue_rows(ui, &mut self.queue);
+            ui.add_space(6.);
+        }
+        let show_failed_rows =
+            |ui: &mut Ui, failed: &mut Vec<Job>, queue: &mut VecDeque<Job>, muted: Color32| {
+                failed.retain(|j| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Retry").clicked() {
+                            let mut retry = j.clone();
+                            retry.attempt = 0;
+                            retry.reason.clear();
+                            queue.push_back(retry);
+                            ui.ctx().request_repaint();
+                            return false;
+                        }
+                        let keep = !ui.button("Dismiss").clicked();
+                        ui.colored_label(Color32::LIGHT_RED, "Failed");
+                        ui.add(Label::new(&j.item.title).truncate());
+                        if !j.reason.is_empty() {
+                            ui.add(
+                                Label::new(txt(&format!("·  {}", j.reason), 12.5, muted))
+                                    .truncate(),
+                            )
+                            .on_hover_text(&j.reason);
+                        }
+                        keep
+                    })
+                    .inner
+                });
+            };
+        if self.failed.len() > 5 {
+            ScrollArea::vertical()
+                .id_salt("download-failed-scroll")
+                .max_height(180.)
+                .show(ui, |ui| {
+                    show_failed_rows(ui, &mut self.failed, &mut self.queue, colors.muted)
+                });
+            ui.add_space(6.);
+        } else if !self.failed.is_empty() {
+            show_failed_rows(ui, &mut self.failed, &mut self.queue, colors.muted);
+            ui.add_space(6.);
+        }
 
         // Helper to build an OfflinePlaylist snapshot for a given custom list.
         let make_playlist = |list_id: i64, start_index: usize| -> Option<OfflinePlaylist> {
@@ -1812,6 +1997,49 @@ mod tests {
             "Example"
         );
         assert_eq!(video_id_from_filename("plain.mp4"), None);
+    }
+
+    #[test]
+    fn reads_non_utf8_ytdlp_output_without_stopping() {
+        // Simulate Turkish cp1254 bytes (Ü=0xDC, ş=0xFE, ı=0xFD) followed by progress.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"[download] Destination: ");
+        raw.extend_from_slice(&[0xDC, b'n', b'i', b'v', b' ', b'H', b'o', 0xFE, b'\r', b'\n']);
+        raw.extend_from_slice(b"  50.0%\n");
+        raw.extend_from_slice(b" 100.0%\n");
+        let mut seen = Vec::new();
+        read_lossy_lines(raw.as_slice(), |line| {
+            seen.push(line.to_owned());
+            true
+        });
+        assert_eq!(seen.len(), 3);
+        assert!(seen[0].starts_with("[download] Destination:"));
+        assert_eq!(seen[1], "  50.0%");
+        assert_eq!(seen[2], " 100.0%");
+    }
+
+    #[test]
+    fn cancels_queued_playlist_jobs_cleanly() {
+        let mut d = Downloads::default();
+        for (idx, list) in [(0, Some(7)), (1, Some(7)), (2, None), (3, Some(9))] {
+            d.queue.push_back(Job {
+                item: Item {
+                    id: format!("video00000{idx}"),
+                    title: format!("Video {idx}"),
+                    ..Default::default()
+                },
+                cap: 720,
+                audio_lang: "original".into(),
+                attempt: 0,
+                reason: String::new(),
+                auto_list: list,
+            });
+        }
+        assert_eq!(d.cancel_playlist(7), 2);
+        assert_eq!(d.queue.len(), 2);
+        assert!(d.queue.iter().all(|j| j.auto_list != Some(7)));
+        assert_eq!(d.cancel_all(), 2);
+        assert!(d.queue.is_empty());
     }
 
     #[test]
