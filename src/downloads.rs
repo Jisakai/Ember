@@ -52,14 +52,25 @@ enum DownloadsView {
     All,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Job {
     item: Item,
     cap: u32,
     audio_lang: String,
+    #[serde(default)]
     attempt: u8,
+    #[serde(default)]
     reason: String,
+    #[serde(default)]
     auto_list: Option<i64>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct SavedQueue {
+    #[serde(default)]
+    paused: bool,
+    #[serde(default)]
+    jobs: Vec<Job>,
 }
 
 struct Active {
@@ -71,6 +82,7 @@ struct Active {
     status: String,
     last_error: String,
     cancelled: bool,
+    paused_requeue: bool,
 }
 
 impl Drop for Active {
@@ -85,6 +97,8 @@ pub struct Downloads {
     failed: Vec<Job>,
     files: Vec<PathBuf>,
     loaded: bool,
+    queue_loaded: bool,
+    paused: bool,
     error: Option<String>,
     asset_tx: Sender<AssetUpdate>,
     asset_rx: Receiver<AssetUpdate>,
@@ -110,6 +124,8 @@ impl Default for Downloads {
             failed: Vec::new(),
             files: Vec::new(),
             loaded: false,
+            queue_loaded: false,
+            paused: false,
             error: None,
             asset_tx,
             asset_rx,
@@ -517,10 +533,121 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
         status,
         last_error: String::new(),
         cancelled: false,
+        paused_requeue: false,
     })
 }
 
+fn save_queue_to(path: &Path, paused: bool, jobs: &[Job]) {
+    if jobs.is_empty() {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let payload = SavedQueue {
+        paused,
+        jobs: jobs.to_vec(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let tmp = path.with_extension("tmp");
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+fn load_queue_from(path: &Path) -> Option<SavedQueue> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+impl Drop for Downloads {
+    fn drop(&mut self) {
+        #[cfg(not(test))]
+        {
+            if let Ok(dir) = folder() {
+                let mut jobs = Vec::new();
+                if let Some(a) = &self.active
+                    && !a.cancelled
+                {
+                    let mut j = a.job.clone();
+                    j.attempt = 0;
+                    j.reason.clear();
+                    jobs.push(j);
+                }
+                jobs.extend(self.queue.iter().cloned());
+                // Persist pending downloads as paused so reopening Ember lets the user resume cleanly.
+                let path = dir.join(".meta").join("queue.json");
+                save_queue_to(&path, true, &jobs);
+            }
+        }
+    }
+}
+
 impl Downloads {
+    fn save_queue(&self) {
+        #[cfg(not(test))]
+        {
+            if let Ok(dir) = folder() {
+                let mut jobs = Vec::new();
+                if let Some(a) = &self.active
+                    && !a.cancelled
+                {
+                    let mut j = a.job.clone();
+                    j.attempt = 0;
+                    j.reason.clear();
+                    jobs.push(j);
+                }
+                jobs.extend(self.queue.iter().cloned());
+                let path = dir.join(".meta").join("queue.json");
+                save_queue_to(&path, self.paused, &jobs);
+            }
+        }
+    }
+
+    fn load_saved_queue(&mut self, db: &Store) {
+        if self.queue_loaded {
+            return;
+        }
+        self.queue_loaded = true;
+        #[cfg(not(test))]
+        {
+            let Ok(dir) = folder() else {
+                return;
+            };
+            let path = dir.join(".meta").join("queue.json");
+            let Some(saved) = load_queue_from(&path) else {
+                return;
+            };
+            self.refresh();
+            for mut j in saved.jobs {
+                if j.item.id.len() != 11 {
+                    continue;
+                }
+                if let Some(existing) = find_saved_file(&self.files, &j.item.id) {
+                    if let Some(lid) = j.auto_list {
+                        let _ = db.add_to_offline_list(lid, &existing);
+                    }
+                    continue;
+                }
+                if self.queue.iter().any(|q| q.item.id == j.item.id) {
+                    continue;
+                }
+                j.attempt = 0;
+                j.reason.clear();
+                self.queue.push_back(j);
+            }
+            if !self.queue.is_empty() {
+                self.paused = saved.paused;
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        #[cfg(test)]
+        let _ = db;
+    }
+
     fn refresh(&mut self) {
         self.loaded = true;
         match folder().and_then(|p| Ok(scan(&p)?)) {
@@ -634,6 +761,8 @@ impl Downloads {
             reason: String::new(),
             auto_list: None,
         });
+        self.paused = false;
+        self.save_queue();
         "Added to Downloads"
     }
 
@@ -683,7 +812,28 @@ impl Downloads {
             });
             queued += 1;
         }
+        if queued > 0 {
+            self.paused = false;
+            self.save_queue();
+        }
         (queued, linked)
+    }
+
+    pub fn pause(&mut self) {
+        self.paused = true;
+        if let Some(a) = &mut self.active
+            && !a.cancelled
+            && !a.paused_requeue
+            && !a.status.starts_with("Combining")
+        {
+            a.paused_requeue = a.child.kill().is_ok();
+        }
+        self.save_queue();
+    }
+
+    pub fn resume(&mut self) {
+        self.paused = false;
+        self.save_queue();
     }
 
     pub fn cancel_playlist(&mut self, list_id: i64) -> usize {
@@ -695,11 +845,16 @@ impl Downloads {
             && !a.cancelled
             && !a.status.starts_with("Combining")
         {
+            a.paused_requeue = false;
             a.cancelled = a.child.kill().is_ok();
             if a.cancelled {
                 removed += 1;
             }
         }
+        if self.queue.is_empty() && self.active.is_none() {
+            self.paused = false;
+        }
+        self.save_queue();
         removed
     }
 
@@ -710,15 +865,19 @@ impl Downloads {
             && !a.cancelled
             && !a.status.starts_with("Combining")
         {
+            a.paused_requeue = false;
             a.cancelled = a.child.kill().is_ok();
             if a.cancelled {
                 removed += 1;
             }
         }
+        self.paused = false;
+        self.save_queue();
         removed
     }
 
     pub fn tick(&mut self, ctx: &Context, db: &Store) -> Option<String> {
+        self.load_saved_queue(db);
         let mut toast = None;
         while let Ok(update) = self.asset_rx.try_recv() {
             match update {
@@ -751,7 +910,16 @@ impl Downloads {
                 a.last_error = e;
             }
             self.refresh();
+            if a.paused_requeue {
+                let mut requeued = a.job.clone();
+                requeued.attempt = 0;
+                requeued.reason.clear();
+                self.queue.push_front(requeued);
+                self.save_queue();
+                return Some("Downloads paused — click Resume anytime".into());
+            }
             if a.cancelled {
+                self.save_queue();
                 return Some("Download cancelled".into());
             }
             if ok && let Some(file_name) = find_saved_file(&self.files, &a.job.item.id) {
@@ -768,6 +936,7 @@ impl Downloads {
                     let _ = db.add_to_offline_list(list_id, &file_name);
                 }
                 self.spawn_assets_fetch(ctx, a.job.item.clone(), file_name, false);
+                self.save_queue();
                 return Some("Saved to Downloads".into());
             }
             if a.last_error.is_empty() && ok {
@@ -782,15 +951,19 @@ impl Downloads {
                 let mut retry = a.job.clone();
                 retry.attempt += 1;
                 self.queue.push_front(retry);
+                self.save_queue();
                 ctx.request_repaint();
                 return toast;
             }
             let mut failed_job = a.job.clone();
             failed_job.reason = a.last_error.clone();
             self.failed.push(failed_job);
+            self.save_queue();
             return Some("Download failed · Open Downloads for details".into());
         }
-        if let Some(mut j) = self.queue.pop_front() {
+        if !self.paused
+            && let Some(mut j) = self.queue.pop_front()
+        {
             ctx.request_repaint();
             let start = || -> anyhow::Result<Active> {
                 let dir = folder()?;
@@ -800,11 +973,13 @@ impl Downloads {
             match start() {
                 Ok(a) => {
                     self.active = Some(a);
+                    self.save_queue();
                 }
                 Err(e) => {
                     self.error = Some(e.to_string());
                     j.reason = e.to_string();
                     self.failed.push(j);
+                    self.save_queue();
                     return Some("Could not start download".into());
                 }
             }
@@ -1061,22 +1236,52 @@ impl Downloads {
         }
         let active_count = usize::from(self.active.as_ref().is_some_and(|a| !a.cancelled));
         let total_pending = active_count + self.queue.len();
+        let mut pause_req = false;
+        let mut resume_req = false;
         let mut cancel_pl_req: Option<(i64, String)> = None;
         let mut cancel_all_req = false;
         let mut retry_all_failed = false;
         let mut dismiss_all_failed = false;
-        if !pending_playlists.is_empty() || total_pending >= 2 || self.failed.len() >= 2 {
+        if total_pending > 0 || self.failed.len() >= 2 {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8., 6.);
                 if total_pending > 0 {
-                    ui.label(txt(
-                        &format!(
-                            "Queue  ·  {active_count} active, {} queued",
-                            self.queue.len()
-                        ),
-                        13.,
-                        colors.muted,
-                    ));
+                    if self.paused {
+                        ui.label(txt(
+                            &format!("Paused  ·  {total_pending} queued"),
+                            13.,
+                            ACCENT,
+                        ));
+                        if ui
+                            .button(txt(
+                                &format!("▶ Resume downloads ({total_pending})"),
+                                13.5,
+                                ACCENT,
+                            ))
+                            .on_hover_text("Continue downloading remaining videos")
+                            .clicked()
+                        {
+                            resume_req = true;
+                        }
+                    } else {
+                        ui.label(txt(
+                            &format!(
+                                "Queue  ·  {active_count} active, {} queued",
+                                self.queue.len()
+                            ),
+                            13.,
+                            colors.muted,
+                        ));
+                        if ui
+                            .button("Pause downloads")
+                            .on_hover_text(
+                                "Stop downloading for now and resume later (saved even if you close Ember)",
+                            )
+                            .clicked()
+                        {
+                            pause_req = true;
+                        }
+                    }
                 }
                 for (lid, name, count) in &pending_playlists {
                     if ui
@@ -1113,7 +1318,16 @@ impl Downloads {
             });
             ui.add_space(6.);
         }
-        if let Some((lid, name)) = cancel_pl_req {
+        if pause_req {
+            self.pause();
+            action = Some(DownloadAction::Notify(
+                "Downloads paused — click Resume anytime".into(),
+            ));
+        } else if resume_req {
+            self.resume();
+            ui.ctx().request_repaint();
+            action = Some(DownloadAction::Notify("Resuming downloads…".into()));
+        } else if let Some((lid, name)) = cancel_pl_req {
             let n = self.cancel_playlist(lid);
             action = Some(DownloadAction::Notify(format!(
                 "Cancelled playlist download “{name}” ({n})"
@@ -1129,16 +1343,27 @@ impl Downloads {
                 j.reason.clear();
                 self.queue.push_back(j);
             }
+            self.paused = false;
+            self.save_queue();
             ui.ctx().request_repaint();
         } else if dismiss_all_failed {
             self.failed.clear();
         }
+        let mut active_pause = false;
         if let Some(a) = &mut self.active {
             card(ui).show(ui, |ui| {
                 ui.strong(&a.job.item.title);
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(&a.status);
+                    if !self.paused
+                        && ui
+                            .add_enabled(!a.cancelled && !a.paused_requeue, Button::new("Pause"))
+                            .on_hover_text("Stop for now and resume later")
+                            .clicked()
+                    {
+                        active_pause = true;
+                    }
                     if ui
                         .add_enabled(
                             !a.cancelled && !a.status.starts_with("Combining"),
@@ -1146,12 +1371,20 @@ impl Downloads {
                         )
                         .clicked()
                     {
+                        a.paused_requeue = false;
                         a.cancelled = a.child.kill().is_ok();
                     }
                 });
             });
             ui.add_space(6.);
         }
+        if active_pause {
+            self.pause();
+            action = Some(DownloadAction::Notify(
+                "Downloads paused — click Resume anytime".into(),
+            ));
+        }
+        let queue_before = self.queue.len();
         let show_queue_rows = |ui: &mut Ui, queue: &mut VecDeque<Job>| {
             queue.retain(|j| {
                 ui.horizontal(|ui| {
@@ -1172,6 +1405,12 @@ impl Downloads {
         } else if !self.queue.is_empty() {
             show_queue_rows(ui, &mut self.queue);
             ui.add_space(6.);
+        }
+        if self.queue.len() != queue_before {
+            if self.queue.is_empty() && self.active.is_none() {
+                self.paused = false;
+            }
+            self.save_queue();
         }
         let show_failed_rows =
             |ui: &mut Ui, failed: &mut Vec<Job>, queue: &mut VecDeque<Job>, muted: Color32| {
@@ -2305,6 +2544,46 @@ mod tests {
         assert!(d.queue.iter().all(|j| j.auto_list != Some(7)));
         assert_eq!(d.cancel_all(), 2);
         assert!(d.queue.is_empty());
+    }
+
+    #[test]
+    fn pauses_resumes_and_persists_download_queue() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "ember-queue-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let path = dir.join("queue.json");
+        let mut d = Downloads::default();
+        d.queue.push_back(Job {
+            item: Item {
+                id: "aaaaaaaaaaa".into(),
+                title: "Lesson 1".into(),
+                ..Default::default()
+            },
+            cap: 480,
+            audio_lang: "original".into(),
+            attempt: 0,
+            reason: String::new(),
+            auto_list: Some(5),
+        });
+        d.pause();
+        assert!(d.paused);
+        let jobs: Vec<Job> = d.queue.iter().cloned().collect();
+        save_queue_to(&path, d.paused, &jobs);
+        let loaded = load_queue_from(&path).expect("saved queue");
+        assert!(loaded.paused);
+        assert_eq!(loaded.jobs.len(), 1);
+        assert_eq!(loaded.jobs[0].item.id, "aaaaaaaaaaa");
+        assert_eq!(loaded.jobs[0].auto_list, Some(5));
+        d.resume();
+        assert!(!d.paused);
+        save_queue_to(&path, false, &[]);
+        assert!(!path.exists());
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
