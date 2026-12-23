@@ -492,9 +492,9 @@ fn collect(v: &V, out: &mut Data, seen: &mut HashSet<String>) {
                             out.items.push(i)
                         }
                     }
-                    "continuationItemRenderer" => {
-                        let tok = s(&get(x, "continuationCommand")["token"]);
-                        if !tok.is_empty() {
+                    "continuationItemRenderer" | "continuationItemViewModel" => {
+                        let tok = s(get(x, "token"));
+                        if out.more.is_empty() && !tok.is_empty() {
                             out.more = tok;
                         }
                     }
@@ -1451,6 +1451,40 @@ mod tests {
             select_audio_format(&single, "original").unwrap()["url"],
             "https://rr1.googlevideo.com/plain"
         );
+    }
+    #[test]
+    fn collects_continuation_item_view_model_first_token() {
+        let mut d = Data::default();
+        collect(
+            &json!([
+                {
+                    "continuationItemViewModel": {
+                        "trigger": "CONTINUATION_TRIGGER_ON_ITEM_SHOWN",
+                        "continuationCommand": {
+                            "innertubeCommand": {
+                                "continuationCommand": {
+                                    "token": "REAL_PAGE_2_TOKEN"
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "continuationItemViewModel": {
+                        "continuationCommand": {
+                            "innertubeCommand": {
+                                "continuationCommand": {
+                                    "token": "SECONDARY_EMPTY_TOKEN"
+                                }
+                            }
+                        }
+                    }
+                }
+            ]),
+            &mut d,
+            &mut HashSet::new(),
+        );
+        assert_eq!(d.more, "REAL_PAGE_2_TOKEN");
     }
     #[test]
     fn excludes() {
