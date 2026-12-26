@@ -182,9 +182,10 @@ impl Store {
  CREATE TABLE IF NOT EXISTS playlist_items(list INTEGER REFERENCES playlists ON DELETE CASCADE,id TEXT,data TEXT,rank INTEGER,PRIMARY KEY(list,id));
  CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,data TEXT,watched_at INTEGER,position_sec REAL,duration_sec REAL);
  CREATE TABLE IF NOT EXISTS cache(key TEXT PRIMARY KEY,data TEXT,expires INTEGER);
- CREATE TABLE IF NOT EXISTS offline_lists(id INTEGER PRIMARY KEY,name TEXT UNIQUE COLLATE NOCASE NOT NULL);
+ CREATE TABLE IF NOT EXISTS offline_lists(id INTEGER PRIMARY KEY,name TEXT UNIQUE COLLATE NOCASE NOT NULL,rank INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS offline_list_items(list INTEGER REFERENCES offline_lists ON DELETE CASCADE,file TEXT NOT NULL,rank INTEGER NOT NULL,PRIMARY KEY(list,file));
  CREATE TABLE IF NOT EXISTS offline_meta(file TEXT PRIMARY KEY,video_id TEXT NOT NULL DEFAULT '',title TEXT NOT NULL DEFAULT '',channel TEXT NOT NULL DEFAULT '',duration TEXT NOT NULL DEFAULT '',thumb_path TEXT NOT NULL DEFAULT '',sub_en TEXT NOT NULL DEFAULT '',sub_en_auto INTEGER NOT NULL DEFAULT 0,sub_tr TEXT NOT NULL DEFAULT '',sub_tr_auto INTEGER NOT NULL DEFAULT 0);
+ CREATE TABLE IF NOT EXISTS data_usage(bucket TEXT PRIMARY KEY,stream INTEGER NOT NULL DEFAULT 0,download INTEGER NOT NULL DEFAULT 0,browse INTEGER NOT NULL DEFAULT 0);
  DELETE FROM cache WHERE expires<unixepoch();")?;
         let has_thumb = db
             .prepare("PRAGMA table_info(subscriptions)")?
@@ -194,6 +195,21 @@ impl Store {
         if !has_thumb {
             db.execute(
                 "ALTER TABLE subscriptions ADD COLUMN thumb TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        let has_list_rank = db
+            .prepare("PRAGMA table_info(offline_lists)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(std::result::Result::ok)
+            .any(|col| col == "rank");
+        if !has_list_rank {
+            db.execute(
+                "ALTER TABLE offline_lists ADD COLUMN rank INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            db.execute(
+                "UPDATE offline_lists SET rank = (SELECT COUNT(*) FROM offline_lists o2 WHERE lower(o2.name) < lower(offline_lists.name) OR (lower(o2.name) = lower(offline_lists.name) AND o2.id <= offline_lists.id))",
                 [],
             )?;
         }
@@ -248,6 +264,78 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+    pub fn flush_usage(&self) -> Result<()> {
+        let delta = crate::usage::take_pending();
+        self.record_usage_delta(delta)
+    }
+    pub(crate) fn record_usage_delta(&self, delta: crate::usage::UsageTotals) -> Result<()> {
+        if delta.is_zero() {
+            return Ok(());
+        }
+        let today: String = self.db.query_row(
+            "SELECT 'day:' || strftime('%Y-%m-%d', 'now', 'localtime')",
+            [],
+            |r| r.get(0),
+        )?;
+        let tx = self.db.unchecked_transaction()?;
+        for bucket in ["total", today.as_str()] {
+            tx.execute(
+                "INSERT INTO data_usage(bucket,stream,download,browse) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(bucket) DO UPDATE SET
+                   stream = stream + excluded.stream,
+                   download = download + excluded.download,
+                   browse = browse + excluded.browse",
+                params![
+                    bucket,
+                    delta.stream as i64,
+                    delta.download as i64,
+                    delta.browse as i64,
+                ],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM data_usage WHERE bucket LIKE 'day:%' AND bucket <> ?1",
+            [today.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn usage_snapshot(&self) -> crate::usage::UsageSnapshot {
+        let _ = self.flush_usage();
+        let read_bucket = |bucket: &str| -> crate::usage::UsageTotals {
+            self.db
+                .query_row(
+                    "SELECT stream,download,browse FROM data_usage WHERE bucket=?1",
+                    [bucket],
+                    |r| {
+                        Ok(crate::usage::UsageTotals {
+                            stream: r.get::<_, i64>(0)?.max(0) as u64,
+                            download: r.get::<_, i64>(1)?.max(0) as u64,
+                            browse: r.get::<_, i64>(2)?.max(0) as u64,
+                        })
+                    },
+                )
+                .unwrap_or_default()
+        };
+        let today_key: String = self
+            .db
+            .query_row(
+                "SELECT 'day:' || strftime('%Y-%m-%d', 'now', 'localtime')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        crate::usage::UsageSnapshot {
+            session: crate::usage::session(),
+            today: read_bucket(&today_key),
+            all_time: read_bucket("total"),
+        }
+    }
+    pub fn reset_usage(&self) -> Result<()> {
+        crate::usage::reset_session();
+        self.db.execute("DELETE FROM data_usage", [])?;
+        Ok(())
+    }
     pub fn subscribed(&self, id: &str) -> bool {
         self.db
             .query_row("SELECT 1 FROM subscriptions WHERE id=?", [id], |_| Ok(()))
@@ -275,16 +363,36 @@ impl Store {
     pub fn offline_lists(&self) -> Result<Vec<(i64, String)>> {
         Ok(self
             .db
-            .prepare("SELECT id,name FROM offline_lists ORDER BY name COLLATE NOCASE")?
+            .prepare("SELECT id,name FROM offline_lists ORDER BY rank ASC, id ASC")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
     }
     pub fn create_offline_list(&self, name: &str) -> Result<i64> {
         let name = name.trim();
         anyhow::ensure!(!name.is_empty(), "Enter a list name");
-        self.db
-            .execute("INSERT INTO offline_lists(name) VALUES(?)", [name])?;
+        self.db.execute(
+            "INSERT INTO offline_lists(name, rank) VALUES(?1, (SELECT COALESCE(MAX(rank), 0) + 1 FROM offline_lists))",
+            [name],
+        )?;
         Ok(self.db.last_insert_rowid())
+    }
+    pub fn reorder_offline_list(&self, list_id: i64, target_index: usize) -> Result<()> {
+        let mut lists = self.offline_lists()?;
+        let Some(from) = lists.iter().position(|(id, _)| *id == list_id) else {
+            return Ok(());
+        };
+        let item = lists.remove(from);
+        let to = target_index.min(lists.len());
+        lists.insert(to, item);
+        let tx = self.db.unchecked_transaction()?;
+        for (idx, (id, _)) in lists.iter().enumerate() {
+            tx.execute(
+                "UPDATE offline_lists SET rank=?1 WHERE id=?2",
+                params![idx as i64 + 1, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
     pub fn find_or_create_offline_list(&self, name: &str) -> Result<i64> {
         let name = name.trim();
@@ -861,6 +969,11 @@ mod tests {
             db.offline_lists()?,
             vec![(dev, "Dev Talks".into()), (flight, "Flight".into())]
         );
+        db.reorder_offline_list(flight, 0)?;
+        assert_eq!(
+            db.offline_lists()?,
+            vec![(flight, "Flight".into()), (dev, "Dev Talks".into())]
+        );
         let meta = OfflineMeta {
             file: "Rust [aqz-KE-bpKQ].mp4".into(),
             video_id: "aqz-KE-bpKQ".into(),
@@ -878,6 +991,18 @@ mod tests {
         db.delete_offline_list(dev)?;
         assert_eq!(db.offline_lists()?, vec![(flight, "Flight".into())]);
         assert_eq!(db.offline_list_files(flight)?, ["Rust [aqz-KE-bpKQ].mp4"]);
+        db.record_usage_delta(crate::usage::UsageTotals {
+            stream: 10_000,
+            download: 50_000,
+            browse: 2_500,
+        })?;
+        let snap = db.usage_snapshot();
+        assert_eq!(snap.today.stream, 10_000);
+        assert_eq!(snap.today.download, 50_000);
+        assert_eq!(snap.today.browse, 2_500);
+        assert_eq!(snap.all_time.total(), 62_500);
+        db.reset_usage()?;
+        assert_eq!(db.usage_snapshot().all_time.total(), 0);
         drop(db);
         std::fs::remove_file(path.join("library.sqlite3"))?;
         std::fs::remove_dir(path)?;

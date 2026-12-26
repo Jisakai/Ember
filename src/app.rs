@@ -398,6 +398,7 @@ impl App {
             }
             self.check(result);
         }
+        let _ = self.db.flush_usage();
         self.last_save = Instant::now();
     }
     pub fn more_related(&mut self) {
@@ -411,6 +412,7 @@ impl App {
         }
         self.extra.click = None;
         self.extra.skip_deadline = None;
+        self.extra.skip_feedback = None;
         self.seeking = None;
         self.save_menu = false;
         self.confirm_clear = false;
@@ -613,6 +615,7 @@ impl App {
             }
             self.extra.click = None;
             self.extra.skip_deadline = None;
+            self.extra.skip_feedback = None;
             self.seeking = None;
             self.save_menu = false;
             self.confirm_clear = false;
@@ -1724,6 +1727,7 @@ impl Drop for App {
                     .take(31),
             );
         }
+        let _ = self.db.flush_usage();
         let _ = self.db.save(&self.prefs);
     }
 }

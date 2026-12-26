@@ -17,8 +17,7 @@ use std::{
 struct State {
     video_horizon: f64,
     speed: f64,
-    phase: f64,
-    samples: VecDeque<(f32, f32)>,
+    samples: VecDeque<(f32, f32, f32)>,
     clock: f64,
     volume: f32,
     paused: bool,
@@ -69,7 +68,6 @@ impl Player {
             state: Mutex::new(State {
                 video_horizon: position,
                 speed: 1.,
-                phase: 0.,
                 samples: VecDeque::with_capacity(8192),
                 clock: position,
                 volume,
@@ -180,6 +178,7 @@ fn prefetch(
     sh: &Arc<Shared>,
     kind: Type,
     resolved: bool,
+    local: bool,
 ) -> Packets {
     // Give streams ample compressed headroom so HTTP range round-trips and
     // brief internet hiccups don't stall playback for several seconds.
@@ -203,7 +202,11 @@ fn prefetch(
             let packet = read_packet(&mut input, index);
             match &packet {
                 Ok(Some(p)) => {
-                    queued.fetch_add(p.size(), Relaxed);
+                    let size = p.size();
+                    queued.fetch_add(size, Relaxed);
+                    if !local {
+                        crate::usage::add_stream(size as u64);
+                    }
                 }
                 Err(_) => {
                     shared.read_failed.store(true, Relaxed);
@@ -259,19 +262,12 @@ fn open_audio_output(sh: &Arc<Shared>, device_failed: &Arc<AtomicBool>) -> Resul
                 return;
             }
             for pair in data.as_chunks_mut::<2>().0 {
-                let Some(&(l, r)) = st.samples.front() else {
+                let Some((l, r, step)) = st.samples.pop_front() else {
                     break;
                 };
-                let (a, b) = st.samples.get(1).copied().unwrap_or((l, r));
-                pair[0] = (l + (a - l) * st.phase as f32) * st.volume;
-                pair[1] = (r + (b - r) * st.phase as f32) * st.volume;
-                let speed = st.speed;
-                st.phase += speed;
-                while st.phase >= 1. {
-                    st.samples.pop_front();
-                    st.phase -= 1.;
-                }
-                st.clock += speed / rate as f64;
+                pair[0] = l * st.volume;
+                pair[1] = r * st.volume;
+                st.clock += step as f64 / rate as f64;
             }
             drop(st);
             shared.clock_tick.notify_one();
@@ -285,6 +281,165 @@ fn open_audio_output(sh: &Arc<Shared>, device_failed: &Arc<AtomicBool>) -> Resul
         device_name,
         rate,
     })
+}
+// Pitch-preserving stereo WSOLA (Waveform Similarity Overlap-Add) time-stretcher.
+// Runs on the audio decode thread so changing playback speed (0.5x–2.0x) keeps voices natural
+// without chipmunk/helium pitch shift and without adding work to the real-time WASAPI callback.
+struct TimeStretch {
+    overlap: usize,
+    seek: usize,
+    in_buf: Vec<(f32, f32)>,
+    prev_tail: Vec<(f32, f32)>,
+    hann: Vec<f32>,
+    frac_pos: f64,
+    started: bool,
+}
+impl TimeStretch {
+    fn new(rate: u32) -> Self {
+        let overlap = ((rate as usize * 12) / 1000).clamp(128, 1024);
+        let seek = ((rate as usize * 15) / 1000).clamp(128, 1024);
+        let hann = (0..overlap)
+            .map(|i| 0.5 - 0.5 * (std::f32::consts::PI * (i as f32 + 0.5) / overlap as f32).cos())
+            .collect();
+        Self {
+            overlap,
+            seek,
+            in_buf: Vec::with_capacity(overlap * 6 + seek),
+            prev_tail: Vec::with_capacity(overlap),
+            hann,
+            frac_pos: 0.,
+            started: false,
+        }
+    }
+    fn reset(&mut self) {
+        self.in_buf.clear();
+        self.prev_tail.clear();
+        self.frac_pos = 0.;
+        self.started = false;
+    }
+    fn buffered_source_secs(&self, rate: u32) -> f64 {
+        if !self.started {
+            return self.in_buf.len() as f64 / rate as f64;
+        }
+        (self.in_buf.len() as f64 - self.frac_pos).max(0.) / rate as f64
+    }
+    fn best_offset(&self, low: usize, high: usize) -> usize {
+        let ov = self.overlap;
+        let eval = |cand: usize| -> f32 {
+            let mut dot = 0.0f32;
+            let mut energy = 1e-9f32;
+            let mut i = 0;
+            while i < ov {
+                let a = self.prev_tail[i].0 + self.prev_tail[i].1;
+                let b = self.in_buf[cand + i].0 + self.in_buf[cand + i].1;
+                dot += a * b;
+                energy += b * b;
+                i += 2;
+            }
+            dot / energy.sqrt()
+        };
+        let mut best = low;
+        let mut best_score = f32::NEG_INFINITY;
+        let mut cand = low;
+        while cand <= high {
+            let score = eval(cand);
+            if score > best_score {
+                best_score = score;
+                best = cand;
+            }
+            cand += 2;
+        }
+        // Single-sample refinement around the coarse best candidate.
+        let r_low = best.saturating_sub(1).max(low);
+        let r_high = (best + 1).min(high);
+        for c in r_low..=r_high {
+            let score = eval(c);
+            if score > best_score {
+                best_score = score;
+                best = c;
+            }
+        }
+        best
+    }
+    fn process(&mut self, input: &[(f32, f32)], speed: f64, out: &mut Vec<(f32, f32, f32)>) {
+        out.clear();
+        let speed = speed.clamp(0.5, 2.0);
+        if (speed - 1.0).abs() < 1e-3 {
+            if self.started || !self.in_buf.is_empty() {
+                if self.started {
+                    let start = (self.frac_pos.round() as usize).min(self.in_buf.len());
+                    for &(l, r) in &self.in_buf[start..] {
+                        out.push((l, r, 1.0));
+                    }
+                } else {
+                    for &(l, r) in &self.in_buf {
+                        out.push((l, r, 1.0));
+                    }
+                }
+                self.reset();
+            }
+            out.reserve(input.len());
+            for &(l, r) in input {
+                out.push((l, r, 1.0));
+            }
+            return;
+        }
+        self.in_buf.extend_from_slice(input);
+        let ov = self.overlap;
+        let half_seek = self.seek / 2;
+        if !self.started {
+            if self.in_buf.len() < ov * 2 {
+                return;
+            }
+            for &(l, r) in &self.in_buf[..ov] {
+                out.push((l, r, 1.0));
+            }
+            self.prev_tail.clear();
+            self.prev_tail.extend_from_slice(&self.in_buf[ov..ov * 2]);
+            self.frac_pos = ov as f64 * speed;
+            self.started = true;
+        }
+        let step_f = speed as f32;
+        loop {
+            let target = self.frac_pos.round() as usize;
+            let low = target.saturating_sub(half_seek);
+            let high = target + half_seek;
+            if high + ov * 2 > self.in_buf.len() {
+                break;
+            }
+            let best = self.best_offset(low, high);
+            out.reserve(ov);
+            for i in 0..ov {
+                let w = self.hann[i];
+                let iw = 1.0 - w;
+                let a = self.prev_tail[i];
+                let b = self.in_buf[best + i];
+                out.push((a.0 * iw + b.0 * w, a.1 * iw + b.1 * w, step_f));
+            }
+            self.prev_tail
+                .copy_from_slice(&self.in_buf[best + ov..best + ov * 2]);
+            self.frac_pos += ov as f64 * speed;
+            let keep_from = (self.frac_pos.floor() as usize).saturating_sub(half_seek);
+            if keep_from > 0 {
+                let drain = keep_from.min(self.in_buf.len());
+                self.in_buf.drain(..drain);
+                self.frac_pos -= drain as f64;
+            }
+        }
+    }
+    fn finish(&mut self, out: &mut Vec<(f32, f32, f32)>) {
+        out.clear();
+        if self.started {
+            for &(l, r) in &self.prev_tail {
+                out.push((l, r, 1.0));
+            }
+        } else {
+            for &(l, r) in &self.in_buf {
+                out.push((l, r, 1.0));
+            }
+        }
+        self.reset();
+    }
 }
 fn decode(
     sh: &Arc<Shared>,
@@ -377,7 +532,7 @@ fn decode(
             .seek(((start + origin) * 1e6) as i64, ..)
             .context("reading stream: seek")?
     }
-    let packets = prefetch(input, index, sh, kind, resolved);
+    let packets = prefetch(input, index, sh, kind, resolved, local);
     if kind == Type::Audio {
         let mut dec = decoder.audio()?;
         let dec_format = dec.format();
@@ -399,10 +554,13 @@ fn decode(
             ff::ChannelLayout::STEREO,
             rate,
         )?;
+        let mut stretcher = TimeStretch::new(rate);
+        let mut stretched = Vec::with_capacity(4096);
         let mut last_device_check = Instant::now();
         let check_device = |audio_out: &mut Option<AudioOut>,
                             rate: &mut u32,
                             resample: &mut software::resampling::Context,
+                            stretcher: &mut TimeStretch,
                             last_check: &mut Instant| {
             let failed = device_failed.load(Relaxed);
             if !failed && last_check.elapsed() < Duration::from_millis(650) {
@@ -431,9 +589,9 @@ fn decode(
                         ) {
                             *rate = new_out.rate;
                             *resample = new_resample;
+                            *stretcher = TimeStretch::new(new_out.rate);
                             let mut st = sh.state.lock().unwrap();
                             st.samples.clear();
-                            st.phase = 0.;
                         }
                     }
                     *audio_out = Some(new_out);
@@ -453,6 +611,7 @@ fn decode(
                 &mut audio_out,
                 &mut rate,
                 &mut resample,
+                &mut stretcher,
                 &mut last_device_check,
             );
             let packet = packets.next()?;
@@ -466,6 +625,7 @@ fn decode(
                     &mut audio_out,
                     &mut rate,
                     &mut resample,
+                    &mut stretcher,
                     &mut last_device_check,
                 );
                 let raw_pts = frame.timestamp().map(|t| t as f64 * tb - origin);
@@ -482,7 +642,10 @@ fn decode(
                 }
                 let samples = &converted.plane::<(f32, f32)>(0)[skip..];
                 let samples_rate = rate;
-                let frame_start_pts = raw_pts.map(|p| p + skip as f64 / samples_rate as f64);
+                let frame_end_pts =
+                    raw_pts.map(|p| p + (skip + samples.len()) as f64 / samples_rate as f64);
+                let speed = sh.state.lock().unwrap().speed;
+                stretcher.process(samples, speed, &mut stretched);
                 loop {
                     if sh.stop.load(Relaxed) {
                         return Ok(());
@@ -491,6 +654,7 @@ fn decode(
                         &mut audio_out,
                         &mut rate,
                         &mut resample,
+                        &mut stretcher,
                         &mut last_device_check,
                     );
                     if rate != samples_rate {
@@ -498,14 +662,20 @@ fn decode(
                     }
                     {
                         let mut st = sh.state.lock().unwrap();
-                        if st.samples.len() < rate as usize / 2 {
+                        if st.samples.len() < rate as usize / 5 {
                             if first {
                                 st.clock = pts.max(start);
                                 first = false
-                            } else if let Some(stream_pts) = frame_start_pts {
-                                // Prevent long-video clock drift (e.g. after 40+ min or BT device swaps).
-                                let buffered = st.samples.len() as f64 / rate as f64;
-                                let expected = stream_pts - buffered;
+                            } else if let Some(stream_end) = frame_end_pts {
+                                // Prevent long-video clock drift across speed changes or BT swaps.
+                                let queued: f64 =
+                                    st.samples.iter().map(|s| s.2 as f64).sum::<f64>()
+                                        / rate as f64;
+                                let pending_out: f64 =
+                                    stretched.iter().map(|s| s.2 as f64).sum::<f64>() / rate as f64;
+                                let buffered =
+                                    queued + pending_out + stretcher.buffered_source_secs(rate);
+                                let expected = stream_end - buffered;
                                 let drift = expected - st.clock;
                                 if drift.abs() > 0.25 {
                                     st.clock = expected;
@@ -513,7 +683,7 @@ fn decode(
                                     st.clock += drift * 0.25;
                                 }
                             }
-                            st.samples.extend(samples);
+                            st.samples.extend(&stretched);
                             break;
                         }
                     }
@@ -521,6 +691,10 @@ fn decode(
                 }
             }
             if packet.is_none() {
+                stretcher.finish(&mut stretched);
+                if !stretched.is_empty() {
+                    sh.state.lock().unwrap().samples.extend(&stretched);
+                }
                 break;
             }
         }
@@ -530,6 +704,7 @@ fn decode(
                 &mut audio_out,
                 &mut rate,
                 &mut resample,
+                &mut stretcher,
                 &mut last_device_check,
             );
             nap()
@@ -692,6 +867,51 @@ fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wsola_preserves_pitch_and_scales_duration() {
+        let rate = 48_000u32;
+        let freq = 440.0f64;
+        let n = rate as usize; // 1 second of 440 Hz stereo sine wave
+        let input: Vec<(f32, f32)> = (0..n)
+            .map(|i| {
+                let s = (std::f64::consts::TAU * freq * i as f64 / rate as f64).sin() as f32;
+                (s, s)
+            })
+            .collect();
+        let measure_hz = |buf: &[(f32, f32, f32)]| -> f64 {
+            // Skip first/last 50ms edge, count rising zero-crossings.
+            let skip = (rate as usize / 20).min(buf.len() / 4);
+            let slice = &buf[skip..buf.len().saturating_sub(skip)];
+            let crossings = slice
+                .windows(2)
+                .filter(|w| w[0].0 <= 0. && w[1].0 > 0.)
+                .count();
+            crossings as f64 * rate as f64 / slice.len() as f64
+        };
+        for speed in [0.5, 1.0, 1.5, 2.0] {
+            let mut ts = TimeStretch::new(rate);
+            let mut out = Vec::new();
+            let mut chunk = Vec::new();
+            for block in input.chunks(1024) {
+                ts.process(block, speed, &mut chunk);
+                out.extend_from_slice(&chunk);
+            }
+            ts.finish(&mut chunk);
+            out.extend_from_slice(&chunk);
+            let expected_len = n as f64 / speed;
+            let len_err = (out.len() as f64 - expected_len).abs() / expected_len;
+            assert!(
+                len_err < 0.08,
+                "speed {speed}: got {} samples, expected ~{expected_len:.0}",
+                out.len()
+            );
+            let measured = measure_hz(&out);
+            assert!(
+                (measured - freq).abs() < 15.0,
+                "speed {speed}: pitch shifted to {measured:.1} Hz (expected ~{freq} Hz)"
+            );
+        }
+    }
     #[test]
     #[ignore = "uses YouTube and the default WASAPI device at zero volume"]
     fn live_playback() -> Result<()> {

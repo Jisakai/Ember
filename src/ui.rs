@@ -1163,6 +1163,115 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                 }
             });
         }
+        if show(
+            "data usage internet bandwidth network traffic streaming downloads browsing bytes gb mb reset",
+        ) {
+            ui.add_space(12.);
+            let snap = self.db.usage_snapshot();
+            let fmt = crate::usage::format_bytes;
+            card(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                cap(ui, "DATA USAGE");
+                ui.label(txt(
+                    "Estimated internet data transferred by Ember (streaming packets, offline downloads, and YouTube browsing).",
+                    13.,
+                    colors.muted,
+                ));
+                ui.add_space(6.);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.;
+                    for (label, totals) in [
+                        ("This session", snap.session),
+                        ("Today", snap.today),
+                        ("All time", snap.all_time),
+                    ] {
+                        Frame::NONE
+                            .fill(colors.tile)
+                            .stroke(Stroke::new(1., colors.line))
+                            .corner_radius(10)
+                            .inner_margin(Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(145.);
+                                ui.label(txt(label, 12., colors.muted));
+                                ui.label(
+                                    RichText::new(fmt(totals.total()))
+                                        .font(bold(18.))
+                                        .color(colors.white),
+                                );
+                                ui.add_space(2.);
+                                ui.label(txt(
+                                    &format!(
+                                        "Stream {}  ·  Down {}  ·  Web {}",
+                                        fmt(totals.stream),
+                                        fmt(totals.download),
+                                        fmt(totals.browse)
+                                    ),
+                                    11.5,
+                                    colors.muted,
+                                ));
+                            });
+                    }
+                });
+                let total_all = snap.all_time.total();
+                if total_all > 0 {
+                    ui.add_space(6.);
+                    let bar_w = ui.available_width().min(520.);
+                    let (bar, _) = ui.allocate_exact_size(vec2(bar_w, 7.), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(bar, 3.5, colors.tile);
+                    let stream_w = bar_w * (snap.all_time.stream as f32 / total_all as f32);
+                    let down_w = bar_w * (snap.all_time.download as f32 / total_all as f32);
+                    let mut x = bar.left();
+                    if stream_w > 0.5 {
+                        p.rect_filled(
+                            Rect::from_min_size(pos2(x, bar.top()), vec2(stream_w, bar.height())),
+                            3.5,
+                            ACCENT,
+                        );
+                        x += stream_w;
+                    }
+                    if down_w > 0.5 {
+                        p.rect_filled(
+                            Rect::from_min_size(pos2(x, bar.top()), vec2(down_w, bar.height())),
+                            3.5,
+                            Color32::from_rgb(76, 154, 255),
+                        );
+                        x += down_w;
+                    }
+                    if bar.right() - x > 0.5 {
+                        p.rect_filled(
+                            Rect::from_min_size(
+                                pos2(x, bar.top()),
+                                vec2(bar.right() - x, bar.height()),
+                            ),
+                            3.5,
+                            colors.muted,
+                        );
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(txt("■ Streaming", 11.5, ACCENT));
+                        ui.label(txt("■ Downloads", 11.5, Color32::from_rgb(76, 154, 255)));
+                        ui.label(txt("■ Browsing & thumbnails", 11.5, colors.muted));
+                    });
+                }
+                ui.add_space(4.);
+                if self.extra.confirm_reset_usage {
+                    ui.horizontal(|ui| {
+                        if ui.button(txt("Reset counters", 14., ACCENT)).clicked() {
+                            if self.check(self.db.reset_usage()).is_some() {
+                                self.notify("Data usage counters reset");
+                            }
+                            self.extra.confirm_reset_usage = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.extra.confirm_reset_usage = false;
+                        }
+                    });
+                } else if ui.button("Reset data usage…").clicked() {
+                    self.extra.confirm_reset_usage = true;
+                }
+            });
+        }
         if show("system updates version github reset cache storage desktop tabs session restore") {
             ui.add_space(12.);
             card(ui).show(ui, |ui| {
@@ -1666,6 +1775,17 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
         if self.tab().data.streams.is_none() {
             return;
         }
+        let now = Instant::now();
+        let accum = match self.extra.skip_feedback {
+            Some((when, prev))
+                if now.duration_since(when) < Duration::from_millis(1100)
+                    && prev.signum() == delta.signum() =>
+            {
+                prev + delta
+            }
+            _ => delta,
+        };
+        self.extra.skip_feedback = Some((now, accum));
         self.current().pos =
             (self.tab().pos + delta).clamp(0., (self.tab().data.duration - 0.25).max(0.));
         if self.active_owns_player() {
@@ -1673,8 +1793,8 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
             self.player_tab_id = None;
         }
         self.waiting_for_frame = true;
-        let delay = Duration::from_millis(95);
-        self.extra.skip_deadline = Some(Instant::now() + delay);
+        let delay = Duration::from_millis(145);
+        self.extra.skip_deadline = Some(now + delay);
         self.ctx.request_repaint_after(delay);
     }
     fn seek(&mut self, t: f64) {
@@ -1757,94 +1877,107 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
             ui.add_space(8.);
             rule(ui);
             ui.add_space(6.);
-            ScrollArea::vertical()
-                .id_salt(("offline-playlist-scroll", pl.list_id))
-                .max_height(520.)
-                .show(ui, |ui| {
-                    let row_w = ui.available_width().max(160.);
-                    for (idx, item) in pl.items.iter().enumerate() {
-                        let active = idx == pl.index;
-                        let (r, res) = ui.allocate_exact_size(vec2(row_w, 58.), Sense::click());
-                        let p = ui.painter();
-                        if active || res.hovered() {
-                            p.rect_filled(r, 8, if active { colors.active } else { colors.hover });
-                        }
-                        if active {
-                            rim(p, r, 8, true);
-                        }
-                        p.text(
-                            pos2(r.left() + 12., r.center().y),
-                            Align2::CENTER_CENTER,
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.;
+                ScrollArea::vertical()
+                    .id_salt(("offline-playlist-scroll", pl.list_id))
+                    .max_height(520.)
+                    .show_rows(ui, 58., pl.items.len(), |ui, range| {
+                        let row_w = ui.available_width().max(160.);
+                        for idx in range {
+                            let item = &pl.items[idx];
+                            let active = idx == pl.index;
+                            let (r, res) = ui.allocate_exact_size(vec2(row_w, 58.), Sense::click());
+                            let p = ui.painter();
+                            if active || res.hovered() {
+                                p.rect_filled(
+                                    r,
+                                    8,
+                                    if active { colors.active } else { colors.hover },
+                                );
+                            }
                             if active {
-                                "▶".into()
+                                rim(p, r, 8, true);
+                            }
+                            p.text(
+                                pos2(r.left() + 12., r.center().y),
+                                Align2::CENTER_CENTER,
+                                if active {
+                                    "▶".into()
+                                } else {
+                                    format!("{}", idx + 1)
+                                },
+                                med(12.),
+                                if active { ACCENT } else { colors.muted },
+                            );
+                            let thumb_r = Rect::from_min_size(
+                                pos2(r.left() + 24., r.top() + 5.),
+                                vec2(84., 48.),
+                            );
+                            p.rect_filled(thumb_r, 6, colors.tile);
+                            if ui.is_rect_visible(thumb_r)
+                                && let Some(tex) = self.thumb(&item.thumb_key)
+                            {
+                                cover(ui, &tex, thumb_r, 6);
                             } else {
-                                format!("{}", idx + 1)
-                            },
-                            med(12.),
-                            if active { ACCENT } else { colors.muted },
-                        );
-                        let thumb_r =
-                            Rect::from_min_size(pos2(r.left() + 24., r.top() + 5.), vec2(84., 48.));
-                        p.rect_filled(thumb_r, 6, colors.tile);
-                        if let Some(tex) = self.thumb(&item.thumb_key) {
-                            cover(ui, &tex, thumb_r, 6);
-                        } else {
-                            let c = thumb_r.center();
-                            p.add(Shape::convex_polygon(
-                                vec![c + vec2(-4., -6.), c + vec2(6., 0.), c + vec2(-4., 6.)],
-                                colors.muted,
-                                Stroke::NONE,
-                            ));
-                        }
-                        if !item.duration.is_empty() {
-                            let dg =
+                                let c = thumb_r.center();
+                                p.add(Shape::convex_polygon(
+                                    vec![c + vec2(-4., -6.), c + vec2(6., 0.), c + vec2(-4., 6.)],
+                                    colors.muted,
+                                    Stroke::NONE,
+                                ));
+                            }
+                            if !item.duration.is_empty() {
+                                let dg = ui.painter().layout_no_wrap(
+                                    item.duration.clone(),
+                                    med(10.),
+                                    WHITE,
+                                );
+                                let bw = (dg.size().x + 8.).min(thumb_r.width() - 4.);
+                                let badge = Rect::from_min_max(
+                                    pos2(thumb_r.right() - bw - 2., thumb_r.bottom() - 15.),
+                                    thumb_r.right_bottom() - vec2(2., 2.),
+                                );
                                 ui.painter()
-                                    .layout_no_wrap(item.duration.clone(), med(10.), WHITE);
-                            let bw = (dg.size().x + 8.).min(thumb_r.width() - 4.);
-                            let badge = Rect::from_min_max(
-                                pos2(thumb_r.right() - bw - 2., thumb_r.bottom() - 15.),
-                                thumb_r.right_bottom() - vec2(2., 2.),
+                                    .rect_filled(badge, 3, Color32::from_black_alpha(196));
+                                ui.painter().galley(
+                                    pos2(
+                                        badge.center().x - dg.size().x * 0.5,
+                                        badge.center().y - dg.size().y * 0.5,
+                                    ),
+                                    dg,
+                                    WHITE,
+                                );
+                            }
+                            let text_x = thumb_r.right() + 9.;
+                            let text_w = (r.right() - text_x - 6.).max(40.);
+                            elide(
+                                ui,
+                                Rect::from_min_size(pos2(text_x, r.top() + 9.), vec2(text_w, 20.)),
+                                &item.title,
+                                med(13.5),
+                                if active { colors.white } else { colors.body },
                             );
-                            ui.painter()
-                                .rect_filled(badge, 3, Color32::from_black_alpha(196));
-                            ui.painter().galley(
-                                pos2(
-                                    badge.center().x - dg.size().x * 0.5,
-                                    badge.center().y - dg.size().y * 0.5,
-                                ),
-                                dg,
-                                WHITE,
+                            let sub = if !item.channel.is_empty() {
+                                item.channel.as_str()
+                            } else if active {
+                                "Playing now"
+                            } else {
+                                "Offline video"
+                            };
+                            elide(
+                                ui,
+                                Rect::from_min_size(pos2(text_x, r.top() + 31.), vec2(text_w, 18.)),
+                                sub,
+                                reg(12.),
+                                if active { ACCENT } else { colors.muted },
                             );
+                            if res.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                jump = Some(idx);
+                            }
                         }
-                        let text_x = thumb_r.right() + 9.;
-                        let text_w = (r.right() - text_x - 6.).max(40.);
-                        elide(
-                            ui,
-                            Rect::from_min_size(pos2(text_x, r.top() + 9.), vec2(text_w, 20.)),
-                            &item.title,
-                            med(13.5),
-                            if active { colors.white } else { colors.body },
-                        );
-                        let sub = if !item.channel.is_empty() {
-                            item.channel.as_str()
-                        } else if active {
-                            "Playing now"
-                        } else {
-                            "Offline video"
-                        };
-                        elide(
-                            ui,
-                            Rect::from_min_size(pos2(text_x, r.top() + 31.), vec2(text_w, 18.)),
-                            sub,
-                            reg(12.),
-                            if active { ACCENT } else { colors.muted },
-                        );
-                        if res.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                            jump = Some(idx);
-                        }
-                        ui.add_space(3.);
-                    }
-                });
+                    });
+            });
         });
         if let Some(idx) = jump {
             self.jump_offline_playlist(idx);
@@ -1956,18 +2089,47 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
         let edge_to_edge = self.full || self.extra.pip;
         ui.painter()
             .rect_filled(r, if edge_to_edge { 0 } else { 10 }, Color32::BLACK);
-        if owns_player && let Some(t) = &self.frame {
+        let skip_pending = self.extra.skip_deadline.is_some();
+        let seek_preview = skip_pending
+            || self.seeking.is_some()
+            || (self.waiting_for_frame && self.tab().data.streams.is_some());
+        if (owns_player || seek_preview)
+            && let Some(t) = self.frame.clone()
+        {
             let size = t.resolution_vec2();
             let rect = Rect::from_center_size(r.center(), size * (w / size.x).min(h / size.y));
-            Image::from_texture(t).paint_at(ui, rect);
-            if self.waiting_for_frame || self.tab().busy {
+            Image::from_texture(&t).paint_at(ui, rect);
+            // While scrubbing or waiting for a seeked frame, preview the target
+            // storyboard tile over the frozen frame so forwarding feels immediate.
+            if seek_preview
+                && let Some((url, uv)) = self
+                    .tab()
+                    .data
+                    .storyboard
+                    .as_ref()
+                    .map(|b| b.tile(self.seeking.unwrap_or(self.tab().pos)))
+                && let Some(texture) = self.thumb(&url)
+            {
+                let inset = Vec2::splat(0.5) / texture.resolution_vec2();
+                let tsize = texture.resolution_vec2() * uv.size();
+                let prect =
+                    Rect::from_center_size(r.center(), tsize * (w / tsize.x).min(h / tsize.y));
+                Image::from_texture(&texture)
+                    .uv(uv.shrink2(inset))
+                    .corner_radius(if edge_to_edge { 0 } else { 10 })
+                    .paint_at(ui, prect);
+            }
+            if (self.waiting_for_frame || self.tab().busy)
+                && !skip_pending
+                && self.seeking.is_none()
+            {
                 ui.painter()
                     .circle_filled(r.center(), 26., Color32::from_black_alpha(166));
                 Spinner::new()
                     .color(WHITE)
                     .paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(32.)));
             }
-        } else if self.tab().busy || owns_player {
+        } else if self.tab().busy || owns_player || seek_preview {
             if self.tab().pos > 0. {
                 let pos = self.tab().pos;
                 if let Some(board) = &self.tab().data.storyboard {
@@ -2007,6 +2169,79 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
                 bold(18.),
                 WHITE,
             );
+        }
+        // YouTube-style forward/rewind visual overlay (accumulates rapid taps).
+        if let Some((when, delta)) = self.extra.skip_feedback {
+            let elapsed = when.elapsed().as_secs_f32();
+            if elapsed < 0.78 {
+                let alpha = if elapsed < 0.45 {
+                    1.0
+                } else {
+                    (1.0 - (elapsed - 0.45) / 0.33).clamp(0.0, 1.0)
+                };
+                let forward = delta >= 0.;
+                let compact = self.extra.pip || r.width() < 420.;
+                let pill_w = if compact { 104. } else { 156. };
+                let pill_h = if compact { 54. } else { 78. };
+                let cx = if forward {
+                    r.right() - r.width() * 0.22
+                } else {
+                    r.left() + r.width() * 0.22
+                };
+                let center = pos2(cx, r.center().y);
+                let pill = Rect::from_center_size(center, vec2(pill_w, pill_h));
+                let p = ui.painter();
+                p.rect_filled(
+                    pill,
+                    pill_h * 0.5,
+                    Color32::from_black_alpha((165. * alpha) as u8),
+                );
+                let dir = if forward { 1. } else { -1. };
+                let chev_y = center.y - if compact { 9. } else { 14. };
+                let chev_gap = if compact { 10. } else { 14. };
+                let chev_sz = if compact { 4.5 } else { 6. };
+                for step in 0..3 {
+                    let phase =
+                        ((elapsed * 6.5 - step as f32 * 0.45).sin() * 0.5 + 0.5).clamp(0.25, 1.0);
+                    let a = (255. * alpha * phase) as u8;
+                    let x = center.x + dir * ((step as f32 - 1.0) * chev_gap);
+                    p.add(Shape::convex_polygon(
+                        vec![
+                            pos2(x - dir * chev_sz * 0.6, chev_y - chev_sz),
+                            pos2(x + dir * chev_sz * 0.8, chev_y),
+                            pos2(x - dir * chev_sz * 0.6, chev_y + chev_sz),
+                        ],
+                        Color32::from_white_alpha(a),
+                        Stroke::NONE,
+                    ));
+                }
+                let secs = delta.abs().round() as i64;
+                let sign = if forward { "+" } else { "-" };
+                let label = if compact {
+                    format!("{sign}{secs}s")
+                } else {
+                    format!("{sign}{secs} seconds")
+                };
+                p.text(
+                    pos2(center.x, center.y + if compact { 7. } else { 9. }),
+                    Align2::CENTER_CENTER,
+                    label,
+                    bold(if compact { 12. } else { 15. }),
+                    Color32::from_white_alpha((245. * alpha) as u8),
+                );
+                if !compact {
+                    p.text(
+                        pos2(center.x, center.y + 26.),
+                        Align2::CENTER_CENTER,
+                        time(self.tab().pos),
+                        med(11.5),
+                        Color32::from_white_alpha((190. * alpha) as u8),
+                    );
+                }
+                ui.ctx().request_repaint();
+            } else {
+                self.extra.skip_feedback = None;
+            }
         }
         if self.extra.pip {
             ui.painter().rect_stroke(

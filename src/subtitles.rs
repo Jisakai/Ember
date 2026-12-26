@@ -125,6 +125,7 @@ fn fetch_url_text(url: &str) -> Result<String> {
         .with_config()
         .limit(4 * 1024 * 1024)
         .read_to_string()?;
+    crate::usage::add_browse(text.len() as u64);
     Ok(text)
 }
 

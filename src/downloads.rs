@@ -110,6 +110,7 @@ pub struct Downloads {
     rename_draft: String,
     confirm_delete_list: Option<i64>,
     dragging: Option<(String, String)>,
+    dragging_list: Option<(i64, String)>,
     select_mode: bool,
     selected_files: HashSet<String>,
     confirm_delete_files: Vec<String>,
@@ -137,6 +138,7 @@ impl Default for Downloads {
             rename_draft: String::new(),
             confirm_delete_list: None,
             dragging: None,
+            dragging_list: None,
             select_mode: false,
             selected_files: HashSet::new(),
             confirm_delete_files: Vec::new(),
@@ -360,7 +362,11 @@ fn cleanup_partial_for_id(dir: &Path, id: &str) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         if name.to_string_lossy().contains(&needle) {
-            let _ = fs::remove_file(entry.path());
+            let path = entry.path();
+            if let Ok(meta) = fs::metadata(&path) {
+                crate::usage::add_download(meta.len());
+            }
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -923,6 +929,14 @@ impl Downloads {
                 return Some("Download cancelled".into());
             }
             if ok && let Some(file_name) = find_saved_file(&self.files, &a.job.item.id) {
+                if let Some(saved_path) = self
+                    .files
+                    .iter()
+                    .find(|p| p.file_name().and_then(|s| s.to_str()) == Some(file_name.as_str()))
+                    && let Ok(meta) = fs::metadata(saved_path)
+                {
+                    crate::usage::add_download(meta.len());
+                }
                 // Save initial metadata immediately and fetch thumbnail + EN/TR subtitles in background.
                 let _ = db.save_offline_meta(&OfflineMeta {
                     file: file_name.clone(),
@@ -1537,6 +1551,8 @@ impl Downloads {
             let stack_pad = 10.;
             let row_height = stack_pad + thumb_h + 76.;
             let mut backfilled = 0;
+            let mut list_reorder_target: Option<usize> = None;
+            let dragging_list_active = self.dragging_list.is_some();
 
             for (row_idx, chunk) in lists.chunks(cols).enumerate() {
                 let (area, _) =
@@ -1545,6 +1561,7 @@ impl Downloads {
                     continue;
                 }
                 for (col_idx, (list_id, list_name)) in chunk.iter().enumerate() {
+                    let global_idx = row_idx * cols + col_idx;
                     let pos = area.min + vec2((width + gap) * col_idx as f32, 0.);
                     let card_rect =
                         Rect::from_min_size(pos, vec2(width, stack_pad + thumb_h + 62.));
@@ -1575,20 +1592,54 @@ impl Downloads {
                             card_rect,
                             ui.scope_id()
                                 .with(("offline-list-card", row_idx, col_idx, list_id)),
-                            Sense::click(),
+                            Sense::click_and_drag(),
                         )
                         .on_hover_cursor(CursorIcon::PointingHand);
 
+                    if res.dragged() {
+                        let delta = ui.input(|i| {
+                            i.pointer
+                                .press_origin()
+                                .zip(i.pointer.interact_pos())
+                                .map(|(a, b)| a.distance(b))
+                                .unwrap_or(0.)
+                        });
+                        if delta > 6. && self.dragging_list.is_none() {
+                            self.dragging_list = Some((*list_id, list_name.clone()));
+                        }
+                    }
+
+                    let is_dragged_list = self
+                        .dragging_list
+                        .as_ref()
+                        .is_some_and(|(id, _)| id == list_id);
                     let p = ui.painter();
-                    if res.hovered() || res.is_pointer_button_down_on() {
+                    if res.hovered() || res.is_pointer_button_down_on() || is_dragged_list {
                         p.rect_filled(
                             card_rect.expand(6.),
                             12,
-                            if res.is_pointer_button_down_on() {
+                            if is_dragged_list || res.is_pointer_button_down_on() {
                                 colors.active
                             } else {
                                 colors.hover
                             },
+                        );
+                    }
+                    if dragging_list_active
+                        && !is_dragged_list
+                        && let Some(pt) = pointer_pos
+                        && card_rect.expand(6.).contains(pt)
+                    {
+                        let after = pt.x > card_rect.center().x;
+                        list_reorder_target = Some(if after { global_idx + 1 } else { global_idx });
+                        let x = if after {
+                            card_rect.right() + 5.
+                        } else {
+                            card_rect.left() - 5.
+                        };
+                        p.line_segment(
+                            [pos2(x, card_rect.top()), pos2(x, card_rect.bottom())],
+                            Stroke::new(3., ACCENT),
                         );
                     }
                     // Stacked YouTube-style playlist top layers above the thumbnail.
@@ -1654,9 +1705,9 @@ impl Downloads {
                         colors.white,
                     );
                     let sub = if count == 0 {
-                        "Empty list · Drag videos from All Downloads"
+                        "Empty list · Drag to reorder"
                     } else {
-                        "Offline list · View full playlist"
+                        "Offline list · Drag to reorder"
                     };
                     elide(
                         ui,
@@ -1669,7 +1720,7 @@ impl Downloads {
                         colors.muted,
                     );
 
-                    if res.clicked() {
+                    if res.clicked() && self.dragging_list.is_none() {
                         self.selected_list = Some(*list_id);
                         self.confirm_delete_list = None;
                     }
@@ -1696,6 +1747,45 @@ impl Downloads {
                             ui.close();
                         }
                     });
+                }
+            }
+            if let Some((drag_id, drag_name)) = self.dragging_list.clone() {
+                if let Some(pt) = pointer_pos {
+                    Area::new(Id::unique("offline-list-drag-ghost"))
+                        .fixed_pos(pt + vec2(14., 12.))
+                        .order(Order::Tooltip)
+                        .interactable(false)
+                        .show(ui.ctx(), |ui| {
+                            Frame::NONE
+                                .fill(colors.raised)
+                                .stroke(Stroke::new(1.5, ACCENT))
+                                .corner_radius(10)
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    let hint = if let Some(idx) = list_reorder_target {
+                                        format!("Move list to position #{}", idx + 1)
+                                    } else {
+                                        "Drag over another list to reorder".into()
+                                    };
+                                    ui.label(txt(&drag_name, 13., colors.white));
+                                    ui.label(txt(&hint, 11.5, ACCENT));
+                                });
+                        });
+                }
+                if !ui.input(|i| i.pointer.primary_down()) {
+                    self.dragging_list = None;
+                    if let Some(mut target_idx) = list_reorder_target {
+                        if let Some(from) = lists.iter().position(|(id, _)| *id == drag_id)
+                            && from < target_idx
+                        {
+                            target_idx = target_idx.saturating_sub(1);
+                        }
+                        if let Err(e) = db.reorder_offline_list(drag_id, target_idx) {
+                            self.error = Some(e.to_string());
+                        }
+                    }
+                } else {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                 }
             }
             if let Some(pid) = play_list_id
@@ -1944,48 +2034,6 @@ impl Downloads {
                     if ui.button("Done").clicked() {
                         self.select_mode = false;
                         self.selected_files.clear();
-                        self.confirm_delete_files.clear();
-                    }
-                });
-            });
-            ui.add_space(8.);
-        }
-
-        if !self.confirm_delete_files.is_empty() {
-            let pending = self.confirm_delete_files.clone();
-            let prompt = if pending.len() == 1 {
-                let f = &pending[0];
-                let name = meta_map
-                    .get(f)
-                    .map(|m| m.title.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| display_title_from_filename(f));
-                format!("Delete “{name}” permanently from disk?")
-            } else {
-                format!(
-                    "Delete {} downloaded videos permanently from disk?",
-                    pending.len()
-                )
-            };
-            card(ui).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(txt(&prompt, 14., colors.white));
-                    if ui.button(txt("Delete permanently", 14., ACCENT)).clicked() {
-                        self.confirm_delete_files.clear();
-                        let (deleted, err) = self.delete_files(db, &pending);
-                        if let Some(e) = err {
-                            self.error = Some(e);
-                        }
-                        if deleted > 0 {
-                            action = Some(DownloadAction::Notify(if deleted == 1 {
-                                "Deleted video from disk".into()
-                            } else {
-                                format!("Deleted {deleted} videos from disk")
-                            }));
-                        }
-                    }
-                    if ui.button("Cancel").clicked() {
                         self.confirm_delete_files.clear();
                     }
                 });
@@ -2357,6 +2405,101 @@ impl Downloads {
 
         if let Some(file) = delete_req {
             self.confirm_delete_files = vec![file];
+        }
+
+        // Centered on-screen confirmation modal for deleting downloaded video files
+        // so the user never has to scroll back to the top of a long list to confirm.
+        if !self.confirm_delete_files.is_empty() {
+            let screen = ui.ctx().content_rect();
+            let pending = self.confirm_delete_files.clone();
+            let title_text = if pending.len() == 1 {
+                "Delete downloaded video?"
+            } else {
+                "Delete downloaded videos?"
+            };
+            let prompt = if pending.len() == 1 {
+                let f = &pending[0];
+                let name = meta_map
+                    .get(f)
+                    .map(|m| m.title.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| display_title_from_filename(f));
+                format!(
+                    "“{name}” will be permanently removed from disk, along with its local thumbnail and subtitles."
+                )
+            } else {
+                format!(
+                    "{} downloaded videos will be permanently removed from disk, along with their local thumbnails and subtitles.",
+                    pending.len()
+                )
+            };
+            let mut cancel = ui.input(|i| i.key_pressed(Key::Escape));
+            let mut confirm = false;
+            Area::new(Id::unique("offline-delete-scrim"))
+                .fixed_pos(screen.min)
+                .order(Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    let (rect, res) = ui.allocate_exact_size(screen.size(), Sense::click());
+                    ui.painter()
+                        .rect_filled(rect, 0, Color32::from_black_alpha(150));
+                    if res.clicked() {
+                        cancel = true;
+                    }
+                });
+            Area::new(Id::unique("offline-delete-dialog"))
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .order(Order::Tooltip)
+                .show(ui.ctx(), |ui| {
+                    Frame::NONE
+                        .fill(colors.raised)
+                        .stroke(Stroke::new(1., colors.line))
+                        .corner_radius(14)
+                        .inner_margin(Margin::same(20))
+                        .shadow(ui.style().visuals.popup_shadow)
+                        .show(ui, |ui| {
+                            ui.set_width((screen.width() - 48.).clamp(260., 400.));
+                            ui.label(
+                                RichText::new(title_text)
+                                    .font(bold(16.))
+                                    .color(colors.white),
+                            );
+                            ui.add_space(8.);
+                            ui.label(txt(&prompt, 13.5, colors.body));
+                            ui.add_space(16.);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.;
+                                if ui
+                                    .add(
+                                        Button::new(txt("Delete permanently", 14., Color32::WHITE))
+                                            .fill(ACCENT)
+                                            .corner_radius(8),
+                                    )
+                                    .clicked()
+                                {
+                                    confirm = true;
+                                }
+                                if ui.add(Button::new("Cancel").corner_radius(8)).clicked() {
+                                    cancel = true;
+                                }
+                            });
+                        });
+                });
+            if confirm {
+                self.confirm_delete_files.clear();
+                let (deleted, err) = self.delete_files(db, &pending);
+                if let Some(e) = err {
+                    self.error = Some(e);
+                }
+                if deleted > 0 {
+                    action = Some(DownloadAction::Notify(if deleted == 1 {
+                        "Deleted video from disk".into()
+                    } else {
+                        format!("Deleted {deleted} videos from disk")
+                    }));
+                }
+            } else if cancel {
+                self.confirm_delete_files.clear();
+            }
         }
 
         if let Some((lid, lname, file, was_member)) = toggle_membership {

@@ -226,10 +226,13 @@ fn post(method: &str, mut body: V, client: &str) -> Result<V> {
             "https://www.youtube.com/youtubei/v1/{method}?prettyPrint=false"
         ))
         .send_json(body)?;
-    Ok(r.body_mut()
+    let text = r
+        .body_mut()
         .with_config()
         .limit(16 * 1024 * 1024)
-        .read_json()?)
+        .read_to_string()?;
+    crate::usage::add_browse(text.len() as u64);
+    Ok(serde_json::from_str(&text)?)
 }
 pub fn thumbnail(url: &str) -> Result<eframe::egui::ColorImage> {
     if let Some(local) = url.strip_prefix("local://") {
@@ -248,6 +251,7 @@ pub fn thumbnail(url: &str) -> Result<eframe::egui::ColorImage> {
         .with_config()
         .limit(2 * 1024 * 1024)
         .read_to_vec()?;
+    crate::usage::add_browse(bytes.len() as u64);
     decode_thumbnail_bytes(&bytes, is_sheet(&url))
 }
 fn decode_thumbnail_bytes(bytes: &[u8], sheet: bool) -> Result<eframe::egui::ColorImage> {
@@ -290,6 +294,7 @@ pub fn download_thumbnail_file(url: &str, dest: &std::path::Path) -> Result<()> 
         .with_config()
         .limit(2 * 1024 * 1024)
         .read_to_vec()?;
+    crate::usage::add_download(bytes.len() as u64);
     // Validate the image decodes safely before writing it to disk.
     let _ = decode_thumbnail_bytes(&bytes, false)?;
     if let Some(parent) = dest.parent() {

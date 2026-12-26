@@ -12,6 +12,7 @@ mod store;
 mod style;
 mod subtitles;
 mod ui;
+mod usage;
 include!("backdrop.rs");
 
 use eframe::egui::*;
