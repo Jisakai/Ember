@@ -329,6 +329,22 @@ impl App {
                     Rect::from_center_size(bar.center(), vec2(w, if hot { 5. } else { 3. }));
                 let p = ui.painter();
                 p.rect_filled(track, 3, Color32::from_white_alpha(56));
+                if len > 0.
+                    && self.active_owns_player()
+                    && let Some(player) = &self.player
+                {
+                    let buffered = player.buffered();
+                    if buffered > pos {
+                        let buf_end = bar.left() + w * (buffered / len).clamp(0., 1.) as f32;
+                        if buf_end > bar.left() {
+                            p.rect_filled(
+                                track.with_max_x(buf_end),
+                                3,
+                                Color32::from_white_alpha(120),
+                            );
+                        }
+                    }
+                }
                 if end > bar.left() {
                     p.rect_filled(track.with_max_x(end), 3, ACCENT);
                 }

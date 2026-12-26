@@ -1808,12 +1808,8 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
         self.extra.skip_feedback = Some((now, accum));
         self.current().pos =
             (self.tab().pos + delta).clamp(0., (self.tab().data.duration - 0.25).max(0.));
-        if self.active_owns_player() {
-            self.player = None;
-            self.player_tab_id = None;
-        }
         self.waiting_for_frame = true;
-        let delay = Duration::from_millis(145);
+        let delay = Duration::from_millis(120);
         self.extra.skip_deadline = Some(now + delay);
         self.ctx.request_repaint_after(delay);
     }
@@ -1825,10 +1821,6 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
         self.current().pos = t.clamp(0., (self.tab().data.duration - 0.25).max(0.));
         if self.tab().busy {
             return;
-        }
-        if self.active_owns_player() {
-            self.player = None;
-            self.player_tab_id = None;
         }
         self.start_seek()
     }

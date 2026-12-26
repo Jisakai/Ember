@@ -7,8 +7,11 @@ use ffmpeg_next as ff;
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        Arc, Condvar, Mutex,
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{self, Relaxed},
+        },
     },
     thread,
     time::{Duration, Instant},
@@ -16,6 +19,7 @@ use std::{
 
 struct State {
     video_horizon: f64,
+    seek_target: f64,
     speed: f64,
     samples: VecDeque<(f32, f32, f32)>,
     clock: f64,
@@ -29,25 +33,44 @@ struct State {
 }
 struct Shared {
     state: Mutex<State>,
-    clock_tick: std::sync::Condvar,
+    clock_tick: Condvar,
+    wake_queues: Mutex<Vec<Arc<Condvar>>>,
+    seek_gen: AtomicU64,
+    audio_buffered: AtomicU64,
+    video_buffered: AtomicU64,
     read_failed: AtomicBool,
     video_hidden: AtomicBool,
     stop: AtomicBool,
     ctx: egui::Context,
 }
 impl Shared {
+    fn wake_all(&self) {
+        self.clock_tick.notify_all();
+        for cv in self.wake_queues.lock().unwrap().iter() {
+            cv.notify_all();
+        }
+    }
     fn fail(&self, e: String) {
-        if !self.stop.swap(true, Relaxed) {
+        if !self.stop.swap(true, Ordering::Relaxed) {
             self.state.lock().unwrap().error = Some(e);
+            self.wake_all();
             self.ctx.request_repaint()
+        }
+    }
+    fn set_buffered(&self, kind: Type, pts: f64) {
+        let bits = pts.to_bits();
+        if kind == Type::Video {
+            self.video_buffered.store(bits, Ordering::Relaxed);
+        } else {
+            self.audio_buffered.store(bits, Ordering::Relaxed);
         }
     }
 }
 pub struct Player(Arc<Shared>);
 impl Drop for Player {
     fn drop(&mut self) {
-        self.0.stop.store(true, Relaxed);
-        self.0.clock_tick.notify_all()
+        self.0.stop.store(true, Ordering::Relaxed);
+        self.0.wake_all();
     }
 }
 impl Player {
@@ -59,14 +82,20 @@ impl Player {
         paused: bool,
         duration: f64,
     ) -> Self {
+        let pos_bits = position.to_bits();
         let shared = Arc::new(Shared {
             read_failed: AtomicBool::new(false),
             video_hidden: AtomicBool::new(false),
             stop: AtomicBool::new(false),
-            clock_tick: std::sync::Condvar::new(),
+            seek_gen: AtomicU64::new(0),
+            audio_buffered: AtomicU64::new(pos_bits),
+            video_buffered: AtomicU64::new(pos_bits),
+            clock_tick: Condvar::new(),
+            wake_queues: Mutex::new(Vec::new()),
             ctx: ctx.clone(),
             state: Mutex::new(State {
                 video_horizon: position,
+                seek_target: position,
                 speed: 1.,
                 samples: VecDeque::with_capacity(8192),
                 clock: position,
@@ -100,10 +129,39 @@ impl Player {
         Self(shared)
     }
     pub fn read_failed(&self) -> bool {
-        self.0.read_failed.load(Relaxed)
+        self.0.read_failed.load(Ordering::Relaxed)
+    }
+    pub fn buffered(&self) -> f64 {
+        let a = f64::from_bits(self.0.audio_buffered.load(Ordering::Relaxed));
+        let v = f64::from_bits(self.0.video_buffered.load(Ordering::Relaxed));
+        a.min(v)
+    }
+    pub fn is_buffered(&self, target: f64) -> bool {
+        let clock = self.0.state.lock().unwrap().clock;
+        target >= clock - 0.1 && target <= self.buffered() - 0.25
+    }
+    pub fn seek(&self, target: f64) -> bool {
+        if self.0.stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut st = self.0.state.lock().unwrap();
+        if st.error.is_some() || st.finished {
+            return false;
+        }
+        let target = target.max(0.);
+        st.seek_target = target;
+        st.clock = target;
+        st.video_horizon = target;
+        st.ready = false;
+        st.samples.clear();
+        st.frame = None;
+        self.0.seek_gen.fetch_add(1, Ordering::SeqCst);
+        drop(st);
+        self.0.wake_all();
+        true
     }
     pub fn set_video_hidden(&self, hidden: bool) {
-        let prev = self.0.video_hidden.swap(hidden, Relaxed);
+        let prev = self.0.video_hidden.swap(hidden, Ordering::Relaxed);
         if prev && !hidden {
             self.0.clock_tick.notify_all();
         }
@@ -158,23 +216,150 @@ fn read_packet(input: &mut format::context::Input, index: usize) -> Result<Optio
 }
 
 // Read compressed packets ahead of presentation so network range requests
-// don't block the next display deadline. Only one RGB frame is retained.
+// don't block the next display deadline, and allow zero-download forward seeks
+// inside the buffered RAM window plus in-place seeks on the open FFmpeg handle.
+struct QueuedPacket {
+    pts: f64,
+    key: bool,
+    size: usize,
+    packet: ff::Packet,
+}
+struct PacketQueue {
+    items: VecDeque<QueuedPacket>,
+    bytes: usize,
+    eof: bool,
+    error: Option<String>,
+    back_pts: f64,
+    pending_seek: Option<(u64, f64)>,
+    applied_gen: u64,
+}
+enum NextPacket {
+    Packet(ff::Packet),
+    Eof,
+    Seeked,
+}
 struct Packets {
-    rx: std::sync::mpsc::Receiver<Result<Option<ff::Packet>>>,
-    bytes: Arc<AtomicUsize>,
+    queue: Arc<Mutex<PacketQueue>>,
+    wake: Arc<Condvar>,
 }
 impl Packets {
-    fn next(&self) -> Result<Option<ff::Packet>> {
-        let packet = self.rx.recv().context("reading stream: reader stopped")??;
-        if let Some(ref p) = packet {
-            self.bytes.fetch_sub(p.size(), Relaxed);
+    fn next(&self, sh: &Shared, my_gen: u64) -> Result<NextPacket> {
+        let mut q = self.queue.lock().unwrap();
+        loop {
+            if sh.stop.load(Ordering::Relaxed) {
+                return Ok(NextPacket::Eof);
+            }
+            if sh.seek_gen.load(Ordering::SeqCst) != my_gen {
+                return Ok(NextPacket::Seeked);
+            }
+            if let Some(item) = q.items.pop_front() {
+                q.bytes = q.bytes.saturating_sub(item.size);
+                self.wake.notify_all();
+                return Ok(NextPacket::Packet(item.packet));
+            }
+            if let Some(err) = q.error.take() {
+                anyhow::bail!("{err}");
+            }
+            if q.eof {
+                return Ok(NextPacket::Eof);
+            }
+            q = self
+                .wake
+                .wait_timeout(q, Duration::from_millis(30))
+                .unwrap()
+                .0;
         }
-        Ok(packet)
+    }
+    fn wait_remote_seek(
+        &self,
+        mut q: std::sync::MutexGuard<'_, PacketQueue>,
+        sh: &Shared,
+        seek_id: u64,
+        target: f64,
+    ) -> Result<bool> {
+        q.items.clear();
+        q.bytes = 0;
+        q.eof = false;
+        q.error = None;
+        q.back_pts = target;
+        q.pending_seek = Some((seek_id, target));
+        self.wake.notify_all();
+        loop {
+            if sh.stop.load(Relaxed) || sh.seek_gen.load(Ordering::SeqCst) != seek_id {
+                return Ok(true);
+            }
+            if q.applied_gen >= seek_id {
+                if let Some(err) = q.error.take() {
+                    anyhow::bail!("{err}");
+                }
+                return Ok(true);
+            }
+            q = self
+                .wake
+                .wait_timeout(q, Duration::from_millis(25))
+                .unwrap()
+                .0;
+        }
+    }
+    fn seek_audio(&self, sh: &Shared, target: f64, seek_id: u64) -> Result<bool> {
+        let mut q = self.queue.lock().unwrap();
+        let in_buf = q.error.is_none()
+            && !q.items.is_empty()
+            && target >= q.items.front().unwrap().pts - 0.15
+            && (target <= q.back_pts - 0.15 || (q.eof && target <= q.back_pts + 0.5));
+        if in_buf {
+            while q.items.len() > 1 && q.items[1].pts < target - 0.15 {
+                if let Some(dropped) = q.items.pop_front() {
+                    q.bytes = q.bytes.saturating_sub(dropped.size);
+                }
+            }
+            q.applied_gen = seek_id;
+            self.wake.notify_all();
+            return Ok(true);
+        }
+        self.wait_remote_seek(q, sh, seek_id, target)
+    }
+    fn seek_video(&self, sh: &Shared, target: f64, cur_pts: f64, seek_id: u64) -> Result<bool> {
+        let mut q = self.queue.lock().unwrap();
+        let in_buf = q.error.is_none()
+            && !q.items.is_empty()
+            && (target <= q.back_pts - 0.1 || (q.eof && target <= q.back_pts + 0.5));
+        if in_buf {
+            if let Some(kf_idx) = q
+                .items
+                .iter()
+                .rposition(|p| p.key && p.pts <= target + 0.05)
+            {
+                let kf_pts = q.items[kf_idx].pts;
+                if cur_pts.is_finite() && cur_pts <= target && cur_pts >= kf_pts - 0.05 {
+                    // Already decoded past this keyframe inside the same GOP: keep going
+                    // through buffered packets without flushing the decoder or downloading.
+                    q.applied_gen = seek_id;
+                    return Ok(false);
+                }
+                for _ in 0..kf_idx {
+                    if let Some(dropped) = q.items.pop_front() {
+                        q.bytes = q.bytes.saturating_sub(dropped.size);
+                    }
+                }
+                q.applied_gen = seek_id;
+                self.wake.notify_all();
+                return Ok(true);
+            }
+            if cur_pts.is_finite() && cur_pts <= target {
+                q.applied_gen = seek_id;
+                return Ok(false);
+            }
+        }
+        self.wait_remote_seek(q, sh, seek_id, target)
     }
 }
 fn prefetch(
     mut input: format::context::Input,
     index: usize,
+    tb: f64,
+    origin: f64,
+    start: f64,
     sh: &Arc<Shared>,
     kind: Type,
     resolved: bool,
@@ -187,40 +372,108 @@ fn prefetch(
         (Type::Video, true) => (900, 10 * 1024 * 1024),
         _ => (900, 1024 * 1024),
     };
-    let (tx, rx) = std::sync::mpsc::sync_channel(count);
-    let bytes = Arc::new(AtomicUsize::new(0));
-    let queued = bytes.clone();
+    let queue = Arc::new(Mutex::new(PacketQueue {
+        items: VecDeque::with_capacity(256),
+        bytes: 0,
+        eof: false,
+        error: None,
+        back_pts: start,
+        pending_seek: None,
+        applied_gen: 0,
+    }));
+    let wake = Arc::new(Condvar::new());
+    sh.wake_queues.lock().unwrap().push(wake.clone());
+    sh.set_buffered(kind, start);
+    let q_ref = queue.clone();
+    let w_ref = wake.clone();
     let shared = sh.clone();
     thread::spawn(move || {
-        while !shared.stop.load(Relaxed) {
-            while queued.load(Relaxed) >= budget {
-                if shared.stop.load(Relaxed) {
-                    return;
+        let mut last_pts = start;
+        loop {
+            let seek_req = {
+                let mut q = q_ref.lock().unwrap();
+                loop {
+                    if shared.stop.load(Relaxed) {
+                        return;
+                    }
+                    if let Some(req) = q.pending_seek.take() {
+                        break Some(req);
+                    }
+                    if !q.eof && q.error.is_none() && q.bytes < budget && q.items.len() < count {
+                        break None;
+                    }
+                    q = w_ref.wait_timeout(q, Duration::from_millis(40)).unwrap().0;
                 }
-                thread::sleep(Duration::from_millis(15));
+            };
+            if let Some((seek_id, target)) = seek_req {
+                let res = input
+                    .seek(((target + origin) * 1e6) as i64, ..)
+                    .context("reading stream: seek");
+                let mut q = q_ref.lock().unwrap();
+                q.items.clear();
+                q.bytes = 0;
+                q.eof = false;
+                q.back_pts = target;
+                last_pts = target;
+                match res {
+                    Ok(()) => {
+                        q.error = None;
+                        q.applied_gen = seek_id;
+                    }
+                    Err(e) => {
+                        shared.read_failed.store(true, Relaxed);
+                        shared.ctx.request_repaint();
+                        q.error = Some(format!("{e:#}"));
+                        q.applied_gen = seek_id;
+                    }
+                }
+                shared.set_buffered(kind, target);
+                w_ref.notify_all();
+                continue;
             }
             let packet = read_packet(&mut input, index);
-            match &packet {
+            let mut q = q_ref.lock().unwrap();
+            if q.pending_seek.is_some() {
+                continue;
+            }
+            match packet {
                 Ok(Some(p)) => {
                     let size = p.size();
-                    queued.fetch_add(size, Relaxed);
                     if !local {
                         crate::usage::add_stream(size as u64);
                     }
+                    let pts = p
+                        .pts()
+                        .or_else(|| p.dts())
+                        .map(|t| t as f64 * tb - origin)
+                        .unwrap_or(last_pts);
+                    last_pts = pts;
+                    let key = p.is_key();
+                    q.bytes += size;
+                    if pts > q.back_pts || q.items.is_empty() {
+                        q.back_pts = pts;
+                        shared.set_buffered(kind, q.back_pts);
+                    }
+                    q.items.push_back(QueuedPacket {
+                        pts,
+                        key,
+                        size,
+                        packet: p,
+                    });
                 }
-                Err(_) => {
+                Ok(None) => {
+                    q.eof = true;
+                }
+                Err(e) => {
                     shared.read_failed.store(true, Relaxed);
                     shared.ctx.request_repaint();
+                    q.error = Some(format!("{e:#}"));
                 }
-                _ => {}
             }
-            let end = !matches!(&packet, Ok(Some(_)));
-            if tx.send(packet).is_err() || end {
-                break;
-            }
+            w_ref.notify_all();
         }
     });
-    Packets { rx, bytes }
+    Packets { queue, wake }
 }
 struct AudioOut {
     _stream: cpal::Stream,
@@ -527,12 +780,18 @@ fn decode(
         context.set_threading(codec::threading::Config::count(3));
     }
     let decoder = context.decoder();
+    let mut my_gen = sh.seek_gen.load(Ordering::SeqCst);
+    let mut start = if my_gen > 0 {
+        sh.state.lock().unwrap().seek_target
+    } else {
+        start
+    };
     if start > 0. {
         input
             .seek(((start + origin) * 1e6) as i64, ..)
             .context("reading stream: seek")?
     }
-    let packets = prefetch(input, index, sh, kind, resolved, local);
+    let packets = prefetch(input, index, tb, origin, start, sh, kind, resolved, local);
     if kind == Type::Audio {
         let mut dec = decoder.audio()?;
         let dec_format = dec.format();
@@ -603,9 +862,20 @@ fn decode(
         };
         let mut frame = frame::Audio::empty();
         let mut first = true;
-        loop {
+        'audio: loop {
             if sh.stop.load(Relaxed) {
                 return Ok(());
+            }
+            let cur_gen = sh.seek_gen.load(Ordering::SeqCst);
+            if cur_gen != my_gen {
+                my_gen = cur_gen;
+                start = sh.state.lock().unwrap().seek_target;
+                first = true;
+                stretcher.reset();
+                if packets.seek_audio(sh, start, my_gen)? {
+                    dec.flush();
+                }
+                continue;
             }
             check_device(
                 &mut audio_out,
@@ -614,13 +884,20 @@ fn decode(
                 &mut stretcher,
                 &mut last_device_check,
             );
-            let packet = packets.next()?;
+            let packet = match packets.next(sh, my_gen)? {
+                NextPacket::Seeked => continue,
+                NextPacket::Packet(p) => Some(p),
+                NextPacket::Eof => None,
+            };
             if let Some(p) = &packet {
                 dec.send_packet(p).context("reading stream: audio packet")?
             } else {
                 dec.send_eof()?
             }
             while dec.receive_frame(&mut frame).is_ok() {
+                if sh.seek_gen.load(Ordering::SeqCst) != my_gen {
+                    continue 'audio;
+                }
                 check_device(
                     &mut audio_out,
                     &mut rate,
@@ -650,6 +927,9 @@ fn decode(
                     if sh.stop.load(Relaxed) {
                         return Ok(());
                     }
+                    if sh.seek_gen.load(Ordering::SeqCst) != my_gen {
+                        continue 'audio;
+                    }
                     check_device(
                         &mut audio_out,
                         &mut rate,
@@ -662,6 +942,9 @@ fn decode(
                     }
                     {
                         let mut st = sh.state.lock().unwrap();
+                        if sh.seek_gen.load(Ordering::SeqCst) != my_gen {
+                            continue 'audio;
+                        }
                         if st.samples.len() < rate as usize / 5 {
                             if first {
                                 st.clock = pts.max(start);
@@ -692,23 +975,29 @@ fn decode(
             }
             if packet.is_none() {
                 stretcher.finish(&mut stretched);
-                if !stretched.is_empty() {
+                if !stretched.is_empty() && sh.seek_gen.load(Ordering::SeqCst) == my_gen {
                     sh.state.lock().unwrap().samples.extend(&stretched);
+                }
+                while !sh.stop.load(Relaxed) && !sh.state.lock().unwrap().samples.is_empty() {
+                    if sh.seek_gen.load(Ordering::SeqCst) != my_gen {
+                        continue 'audio;
+                    }
+                    check_device(
+                        &mut audio_out,
+                        &mut rate,
+                        &mut resample,
+                        &mut stretcher,
+                        &mut last_device_check,
+                    );
+                    nap()
+                }
+                if sh.seek_gen.load(Ordering::SeqCst) != my_gen {
+                    continue 'audio;
                 }
                 break;
             }
         }
         ensure!(!first, "no audio samples");
-        while !sh.stop.load(Relaxed) && !sh.state.lock().unwrap().samples.is_empty() {
-            check_device(
-                &mut audio_out,
-                &mut rate,
-                &mut resample,
-                &mut stretcher,
-                &mut last_device_check,
-            );
-            nap()
-        }
         let mut st = sh.state.lock().unwrap();
         ensure!(
             st.duration <= 0. || st.clock + 2. >= st.duration,
@@ -716,6 +1005,7 @@ fn decode(
         );
         st.finished = true;
         drop(st);
+        sh.wake_all();
         sh.ctx.request_repaint();
     } else {
         let mut dec = decoder.video()?;
@@ -726,26 +1016,50 @@ fn decode(
         let mut rgb = frame::Video::empty();
         let mut first = true;
         let mut dropped: u8 = 0;
-        loop {
+        let mut cur_pts = f64::NEG_INFINITY;
+        'video: loop {
             if sh.stop.load(Relaxed) {
                 return Ok(());
             }
-            let packet = packets.next()?;
+            let cur_gen = sh.seek_gen.load(Ordering::SeqCst);
+            if cur_gen != my_gen {
+                my_gen = cur_gen;
+                start = sh.state.lock().unwrap().seek_target;
+                first = true;
+                dropped = 0;
+                if packets.seek_video(sh, start, cur_pts, my_gen)? {
+                    dec.flush();
+                    cur_pts = f64::NEG_INFINITY;
+                }
+                continue;
+            }
+            let packet = match packets.next(sh, my_gen)? {
+                NextPacket::Seeked => continue,
+                NextPacket::Packet(p) => Some(p),
+                NextPacket::Eof => None,
+            };
             if let Some(p) = &packet {
                 dec.send_packet(p).context("reading stream: video packet")?
             } else {
                 dec.send_eof()?
             }
             while dec.receive_frame(&mut frame).is_ok() {
+                if sh.seek_gen.load(Ordering::SeqCst) != my_gen {
+                    continue 'video;
+                }
                 let pts = frame
                     .timestamp()
                     .map(|t| t as f64 * tb - origin)
                     .unwrap_or(start);
+                cur_pts = pts;
                 if pts + 0.04 < start {
                     continue;
                 }
                 let clock = {
                     let mut state = sh.state.lock().unwrap();
+                    if sh.seek_gen.load(Ordering::SeqCst) != my_gen {
+                        continue 'video;
+                    }
                     state.video_horizon = state.video_horizon.max(pts);
                     if sh.video_hidden.load(Relaxed) {
                         state.ready = true;
@@ -760,6 +1074,7 @@ fn decode(
                         && (st.paused || pts > st.clock + 0.05)
                         && !st.finished
                         && !sh.stop.load(Relaxed)
+                        && sh.seek_gen.load(Ordering::SeqCst) == my_gen
                     {
                         st = sh
                             .clock_tick
@@ -769,6 +1084,9 @@ fn decode(
                     }
                     if st.finished || sh.stop.load(Relaxed) {
                         return Ok(());
+                    }
+                    if sh.seek_gen.load(Ordering::SeqCst) != my_gen {
+                        continue 'video;
                     }
                     if sh.video_hidden.load(Relaxed) {
                         first = false;
@@ -824,6 +1142,7 @@ fn decode(
                     && (st.paused || pts > st.clock + 0.005)
                     && !st.finished
                     && !sh.stop.load(Relaxed)
+                    && sh.seek_gen.load(Ordering::SeqCst) == my_gen
                 {
                     st = sh
                         .clock_tick
@@ -833,6 +1152,9 @@ fn decode(
                 }
                 if st.finished || sh.stop.load(Relaxed) {
                     return Ok(());
+                }
+                if sh.seek_gen.load(Ordering::SeqCst) != my_gen {
+                    continue 'video;
                 }
                 if !first && dropped < 2 && pts + 0.08 < st.clock {
                     dropped += 1;
@@ -850,16 +1172,29 @@ fn decode(
                 sh.ctx.request_repaint();
             }
             if packet.is_none() {
+                ensure!(!first, "no video frames");
+                let mut st = sh.state.lock().unwrap();
+                ensure!(
+                    st.duration <= 0. || st.video_horizon + 2. >= st.duration,
+                    "reading stream: premature video end"
+                );
+                st.video_horizon = f64::INFINITY;
+                while !st.finished
+                    && !sh.stop.load(Relaxed)
+                    && sh.seek_gen.load(Ordering::SeqCst) == my_gen
+                {
+                    st = sh
+                        .clock_tick
+                        .wait_timeout(st, Duration::from_millis(40))
+                        .unwrap()
+                        .0;
+                }
+                if sh.seek_gen.load(Ordering::SeqCst) != my_gen {
+                    continue 'video;
+                }
                 break;
             }
         }
-        ensure!(!first, "no video frames");
-        let mut st = sh.state.lock().unwrap();
-        ensure!(
-            st.duration <= 0. || st.video_horizon + 2. >= st.duration,
-            "reading stream: premature video end"
-        );
-        st.video_horizon = f64::INFINITY;
     }
     Ok(())
 }

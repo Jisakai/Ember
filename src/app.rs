@@ -547,9 +547,23 @@ impl App {
         }
     }
     pub fn start_seek(&mut self) {
-        if self.prefs.fallback
-            && (self.tab().backup.is_some() || (self.tab().resolving && self.tab().pos >= 15.))
+        let target = self.tab().pos;
+        let need_resolver = self.prefs.fallback
+            && (self.tab().backup.is_some() || (self.tab().resolving && target >= 15.));
+        if self.active_owns_player()
+            && let Some(player) = &self.player
+            && (!need_resolver || player.is_buffered(target))
+            && player.seek(target)
         {
+            self.waiting_for_frame = true;
+            self.last_save = Instant::now();
+            return;
+        }
+        if self.active_owns_player() {
+            self.player = None;
+            self.player_tab_id = None;
+        }
+        if need_resolver {
             self.resolve_once()
         } else {
             self.start()
@@ -1525,15 +1539,24 @@ impl App {
             }
             let show_mini = !is_active && self.prefs.miniplayer && !self.miniplayer_dismissed;
             let hide_video = !is_active && !show_mini && !self.prefs.background_video;
+            let skipping_here = is_active && self.extra.skip_deadline.is_some();
             let (pos, len, im, err, done) = {
                 let player = self.player.as_ref().unwrap();
                 player.set_video_hidden(hide_video);
-                player.poll_speed(self.tabs[p_idx].paused, self.prefs.volume, self.prefs.speed)
+                player.poll_speed(
+                    self.tabs[p_idx].paused || skipping_here,
+                    self.prefs.volume,
+                    self.prefs.speed,
+                )
             };
-            self.tabs[p_idx].pos = pos;
+            if !skipping_here {
+                self.tabs[p_idx].pos = pos;
+            }
             self.tabs[p_idx].data.duration = len;
             if let Some(im) = im {
-                self.waiting_for_frame = false;
+                if !skipping_here {
+                    self.waiting_for_frame = false;
+                }
                 if is_active
                     && self.prefs.ambient
                     && !self.full
