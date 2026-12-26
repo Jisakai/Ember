@@ -230,6 +230,7 @@ impl App {
             playlist_drag: None,
         };
         api::set_yt_lang(&a.prefs.yt_lang);
+        api::set_cookies_browser(&a.prefs.cookies_browser);
         a.load(page);
         if a.prefs.backdrop_mode() == "wallpaper" {
             a.refresh_wallpaper();
@@ -1331,7 +1332,10 @@ impl App {
                     if matches!(kind, Job::Related | Job::Comments) {
                         t.related_error = e.to_string()
                     } else {
-                        t.data.error = e.to_string()
+                        t.data.error = e.to_string();
+                        if n == self.active || self.player_tab_id == Some(id) {
+                            self.waiting_for_frame = false;
+                        }
                     }
                     continue;
                 }

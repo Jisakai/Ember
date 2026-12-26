@@ -438,6 +438,9 @@ fn launch(job: &Job, dir: &Path, bin: &Path, ctx: &Context) -> anyhow::Result<Ac
             "--merge-output-format",
             "mp4",
         ]);
+    if let Some(browser) = crate::api::cookies_browser() {
+        cmd.args(["--cookies-from-browser", browser]);
+    }
     if job.attempt == 1 {
         // 2nd pass: switch to visionos/web_safari which avoids TVHTML5 audio 403s/resets.
         // Stale partials from attempt 0 were already cleaned above, so yt-dlp can still
@@ -960,7 +963,9 @@ impl Downloads {
             let unrecoverable = err_lower.contains("sign in")
                 || err_lower.contains("private video")
                 || err_lower.contains("video unavailable")
-                || err_lower.contains("members-only");
+                || err_lower.contains("members-only")
+                || err_lower.contains("could not copy")
+                || err_lower.contains("dpapi");
             if a.job.attempt < 2 && !unrecoverable {
                 let mut retry = a.job.clone();
                 retry.attempt += 1;

@@ -44,6 +44,36 @@ pub const YT_LANGS: [(&str, &str, &str); 7] = [
     ("ko", "KR", "한국어 (KR)"),
 ];
 static YT_LANG_IDX: AtomicUsize = AtomicUsize::new(0);
+pub const COOKIE_BROWSERS: &[(&str, &str)] = &[
+    ("off", "Off (anonymous)"),
+    ("firefox", "Firefox"),
+    ("edge", "Microsoft Edge"),
+    ("chrome", "Google Chrome"),
+    ("brave", "Brave"),
+    ("opera", "Opera"),
+];
+static COOKIE_BROWSER_IDX: AtomicUsize = AtomicUsize::new(0);
+pub fn set_cookies_browser(code: &str) {
+    let idx = COOKIE_BROWSERS
+        .iter()
+        .position(|(c, _)| c.eq_ignore_ascii_case(code))
+        .unwrap_or(0);
+    COOKIE_BROWSER_IDX.store(idx, Relaxed);
+}
+pub fn cookies_browser() -> Option<&'static str> {
+    let idx = COOKIE_BROWSER_IDX.load(Relaxed);
+    COOKIE_BROWSERS
+        .get(idx)
+        .map(|(c, _)| *c)
+        .filter(|c| *c != "off")
+}
+pub fn cookies_browser_label(code: &str) -> &'static str {
+    COOKIE_BROWSERS
+        .iter()
+        .find(|(c, _)| c.eq_ignore_ascii_case(code))
+        .map(|(_, label)| *label)
+        .unwrap_or(COOKIE_BROWSERS[0].1)
+}
 pub fn set_yt_lang(code: &str) {
     let idx = YT_LANGS
         .iter()
@@ -1146,8 +1176,8 @@ fn resolve_with(id: &str, cap: u32, extractor: &str, audio_lang: &str) -> Result
     let fmt = format!(
         "bv[height<={cap}][vcodec^=avc1]+({audio_sel})/bv[height<={cap}]+({audio_sel})/b[height<={cap}]"
     );
-    let output = std::process::Command::new(exe)
-        .creation_flags(0x08000000)
+    let mut cmd = std::process::Command::new(exe);
+    cmd.creation_flags(0x08000000)
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8:replace")
         .args([
@@ -1168,12 +1198,46 @@ fn resolve_with(id: &str, cap: u32, extractor: &str, audio_lang: &str) -> Result
             "--dump-json",
             "-f",
             &fmt,
-            &format!("https://www.youtube.com/watch?v={id}"),
-        ])
+        ]);
+    if let Some(browser) = cookies_browser() {
+        cmd.args(["--cookies-from-browser", browser]);
+    }
+    let output = cmd
+        .arg(format!("https://www.youtube.com/watch?v={id}"))
         .output()
         .context("Cannot launch yt-dlp.exe")?;
-    let info: V =
-        serde_json::from_slice(&output.stdout).context("No playable formats from yt-dlp")?;
+    let info: V = match serde_json::from_slice(&output.stdout) {
+        Ok(v) => v,
+        Err(_) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let reason = stderr
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| l.starts_with("ERROR:"))
+                .map(|l| {
+                    let msg = l.trim_start_matches("ERROR:").trim();
+                    if let Some((_, rest)) = msg.split_once(": ")
+                        && msg.starts_with('[')
+                    {
+                        rest.trim()
+                    } else {
+                        msg
+                    }
+                })
+                .filter(|s| !s.is_empty());
+            if let Some(msg) = reason {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("sign in") && cookies_browser().is_none() {
+                    anyhow::bail!(
+                        "YouTube asked to sign in (bot check) — set Browser cookies in Settings → Playback or retry later"
+                    );
+                }
+                anyhow::bail!("{}", msg.chars().take(160).collect::<String>());
+            }
+            anyhow::bail!("No playable formats from yt-dlp");
+        }
+    };
     let selected = arr(&info["requested_formats"]);
     let url = |v: &V| {
         v["url"]

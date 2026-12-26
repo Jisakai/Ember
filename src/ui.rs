@@ -984,7 +984,7 @@ impl App {
             });
         }
         if show(
-            "playback speed ambient theater automatic recovery quality audio voice dub language youtube titles region original subtitles captions cc fullscreen client resolver yt-dlp volume prepare miniplayer tray background tab always video",
+            "playback speed ambient theater automatic recovery quality audio voice dub language youtube titles region original subtitles captions cc fullscreen client resolver yt-dlp cookies browser sign in bot chrome edge firefox brave volume prepare miniplayer tray background tab always video",
         ) {
             ui.add_space(12.);
             card(ui).show(ui, |ui| {
@@ -1068,6 +1068,26 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
             });
             ui.label(txt(
                 "Sets the language YouTube uses for video titles and channel pages so titles stay consistent instead of mixing translations.",
+                13.,
+                colors.muted,
+            ));
+            ui.add_space(6.);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Browser cookies (yt-dlp)");
+                ComboBox::from_id_salt("yt-cookies")
+                    .selected_text(api::cookies_browser_label(&self.prefs.cookies_browser))
+                    .show_ui(ui, |ui| {
+                        for (code, label) in api::COOKIE_BROWSERS {
+                            ui.selectable_value(
+                                &mut self.prefs.cookies_browser,
+                                (*code).into(),
+                                *label,
+                            );
+                        }
+                    });
+            });
+            ui.label(txt(
+                "Optional: uses your signed-in browser session for yt-dlp downloads and fallback playback when YouTube asks to sign in. Firefox works while open; Chrome/Edge may need to be closed.",
                 13.,
                 colors.muted,
             ));
@@ -2090,9 +2110,10 @@ ui.horizontal_wrapped(|ui|{ui.label("Speed");for speed in [0.5,0.75,1.,1.25,1.5,
         ui.painter()
             .rect_filled(r, if edge_to_edge { 0 } else { 10 }, Color32::BLACK);
         let skip_pending = self.extra.skip_deadline.is_some();
-        let seek_preview = skip_pending
+        let seek_preview = (skip_pending
             || self.seeking.is_some()
-            || (self.waiting_for_frame && self.tab().data.streams.is_some());
+            || (self.waiting_for_frame && self.tab().data.streams.is_some()))
+            && self.tab().data.error.is_empty();
         if (owns_player || seek_preview)
             && let Some(t) = self.frame.clone()
         {
@@ -3076,6 +3097,10 @@ impl App {
         if prev.yt_lang != self.prefs.yt_lang {
             api::set_yt_lang(&self.prefs.yt_lang);
             self.invalidate_home();
+        }
+        if prev.cookies_browser != self.prefs.cookies_browser {
+            api::set_cookies_browser(&self.prefs.cookies_browser);
+            self.clear_streams();
         }
         if prev.hide_shorts != self.prefs.hide_shorts
             || prev.hide_watched != self.prefs.hide_watched
